@@ -1,0 +1,18 @@
+# Never commit copyrighted PS2 game assets, ISOs, saves, or local build/log files!
+*.iso
+*.bin
+*.cue
+*.chd
+game_data/
+mc0/
+mc1/
+logs/
+release/
+pmw2_launcher.ini
+*.png
+*.wav
+*.err
+*.log
+imgui.ini
+PS2Recomp/build/
+launcher/*.res

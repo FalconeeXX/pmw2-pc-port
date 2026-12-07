@@ -1,0 +1,33 @@
+# Pac-Man World 2 — Native PC Port (Windows x64)
+
+Native Windows PC port of **Pac-Man World 2 (Europe PAL, `SCES_508.88`)**, built with static PS2 recompilation (`PS2Recomp`), OpenGL 3.3 hardware rendering, full PAL 50 Hz `.PSS` FMV & audio support, and custom modding.
+
+> **Legal Notice:** This repository contains **zero** copyrighted game assets, ISOs, BIOS files, or retail binaries. You must supply your own legally obtained PS2 disc image (`SCES_508.88`).
+
+## Quick Start
+
+1. Download the latest release (or build from source) so you have `PMW2_Launcher.exe`, `ps2EntryRunner.exe`, and the runtime DLLs in the same folder.
+2. Run **`PMW2_Launcher.exe`**.
+3. Click **Browse ISO...** and select your **Pac-Man World 2 (Europe PAL — `SCES_508.88`)** `.iso` file.
+4. Choose your resolution, 3D internal scale (`2x` HD / `3x` 2K / `4x` 4K), fullscreen/widescreen and mod options.
+5. Click **Play Pac-Man World 2**.
+   - On first launch, the launcher automatically validates `SCES_508.88` and extracts your ISO into `.\game_data\`.
+   - On subsequent launches, the game starts immediately and passes your ISO path to the runtime via `PS2X_CD_IMAGE` for full CD audio (`AUDIO.IRX`).
+
+## Hotkeys In-Game
+- **F11** or **Alt + Enter**: Toggle Fullscreen
+- **F9**: Toggle 16:9 Widescreen Stretch
+- **F10**: Toggle FPS Counter
+
+## Features
+- Native OpenGL 3.3 hardware renderer with 1x–4x internal resolution scaling
+- Full `.PSS` intro & cutscene playback (`LOGO.PSS`, `INTRO.PSS`, in-game movies) with 1:1 PAL 50 Hz A/V sync
+- Full SPU2 + `AUDIO.IRX` 48 kHz BGM and SFX playback
+- Native controller support (DualSense / DualShock 4 / XInput) + Keyboard
+- Loose-file and custom `.RAR` modding in `./mods/` (see `MODDING_GUIDE.md`)
+
+## Building the Launcher
+```bat
+launcher\build_launcher.bat
+```
+Outputs `PMW2_Launcher.exe` (statically linked Win32 executable, zero extra DLL dependencies).
