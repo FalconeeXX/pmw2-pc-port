@@ -1,0 +1,232 @@
+{
+  "format": 1,
+  "game": "pmw2-pc-port",
+  "source": "events",
+  "console": "ps2",
+  "copies": ["SCES_508.88"],
+  "versions": ">=1.2.0",
+  "voids": ["modding/start_level"],
+  "achievements": [
+    {
+      "id": 1,
+      "title": "First Steps in Pac-Land",
+      "description": "Complete The Bear Basics in the Forest.",
+      "points": 5,
+      "type": "progression",
+      "event": "win_forest1e"
+    },
+    {
+      "id": 2,
+      "title": "Canyon Hopper",
+      "description": "Complete Canyon Chaos in the Forest.",
+      "points": 5,
+      "type": "progression",
+      "event": "win_forest2e"
+    },
+    {
+      "id": 3,
+      "title": "Pond Explorer",
+      "description": "Complete Pac-Dot Pond in the Forest.",
+      "points": 5,
+      "type": "progression",
+      "event": "win_forest3e"
+    },
+    {
+      "id": 4,
+      "title": "Frog Crusher",
+      "description": "Defeat Blinky's Killer Frog and clear the Forest.",
+      "points": 10,
+      "type": "progression",
+      "event": "beat_blinky_frog"
+    },
+    {
+      "id": 5,
+      "title": "Canopy Climber",
+      "description": "Complete B-Doing Woods in Tree Tops.",
+      "points": 5,
+      "type": "progression",
+      "event": "win_trees1e"
+    },
+    {
+      "id": 6,
+      "title": "Timber Runner",
+      "description": "Complete Treewood Forest in Tree Tops.",
+      "points": 5,
+      "type": "progression",
+      "event": "win_trees2e"
+    },
+    {
+      "id": 7,
+      "title": "Spark Dodger",
+      "description": "Complete Butane Pain in Tree Tops.",
+      "points": 5,
+      "type": "progression",
+      "event": "win_trees3e"
+    },
+    {
+      "id": 8,
+      "title": "Blade Breaker",
+      "description": "Defeat Inky's Blade-O-Matic and clear Tree Tops.",
+      "points": 10,
+      "type": "progression",
+      "event": "beat_inky_blade"
+    },
+    {
+      "id": 9,
+      "title": "Glacier Glider",
+      "description": "Complete Ice River Run on Snow Mountain.",
+      "points": 5,
+      "type": "progression",
+      "event": "win_snow1e"
+    },
+    {
+      "id": 10,
+      "title": "Outrunning the Drift",
+      "description": "Complete Avalanche Alley on Snow Mountain.",
+      "points": 5,
+      "type": "progression",
+      "event": "win_snow2e"
+    },
+    {
+      "id": 11,
+      "title": "Summit Skater",
+      "description": "Complete Blade Mountain on Snow Mountain.",
+      "points": 10,
+      "type": "progression",
+      "event": "win_snow3e"
+    },
+    {
+      "id": 12,
+      "title": "Bear Tamer",
+      "description": "Defeat Pinky's Revenge and clear Snow Mountain.",
+      "points": 10,
+      "type": "progression",
+      "event": "beat_pinky_revenge"
+    },
+    {
+      "id": 13,
+      "title": "Into the Heat",
+      "description": "Complete Into the Volcano.",
+      "points": 5,
+      "type": "progression",
+      "event": "win_lava1e"
+    },
+    {
+      "id": 14,
+      "title": "Ash and Embers",
+      "description": "Complete Volcanic Panic.",
+      "points": 5,
+      "type": "progression",
+      "event": "win_lava2e"
+    },
+    {
+      "id": 15,
+      "title": "Magma Jumper",
+      "description": "Complete Magma Opus.",
+      "points": 10,
+      "type": "progression",
+      "event": "win_lava3e"
+    },
+    {
+      "id": 16,
+      "title": "Caldera Champion",
+      "description": "Defeat Clyde in the Caldera and clear the Volcano.",
+      "points": 10,
+      "type": "progression",
+      "event": "beat_clyde_caldera"
+    },
+    {
+      "id": 17,
+      "title": "Deep Sea Diver",
+      "description": "Complete Scuba Duba in the Ocean.",
+      "points": 5,
+      "type": "progression",
+      "event": "win_ocean1e"
+    },
+    {
+      "id": 18,
+      "title": "Fin Evader",
+      "description": "Complete Shark Attack in the Ocean.",
+      "points": 5,
+      "type": "progression",
+      "event": "win_ocean2e"
+    },
+    {
+      "id": 19,
+      "title": "Submarine Captain",
+      "description": "Complete Yellow Pac-Marine in the Ocean.",
+      "points": 10,
+      "type": "progression",
+      "event": "win_ocean3e"
+    },
+    {
+      "id": 20,
+      "title": "Abyssal Victor",
+      "description": "Defeat Whale on a Sub and clear the Ocean.",
+      "points": 25,
+      "type": "progression",
+      "event": "beat_whale_sub"
+    },
+    {
+      "id": 21,
+      "title": "Misty Crossing",
+      "description": "Complete Ghost Bayou on Ghost Island.",
+      "points": 10,
+      "type": "progression",
+      "event": "win_ghost1e"
+    },
+    {
+      "id": 22,
+      "title": "Creaking Planks",
+      "description": "Complete Haunted Boardwalk on Ghost Island.",
+      "points": 10,
+      "type": "progression",
+      "event": "win_ghost2e"
+    },
+    {
+      "id": 23,
+      "title": "Midnight Sprint",
+      "description": "Complete Night Crawling on Ghost Island.",
+      "points": 10,
+      "type": "progression",
+      "event": "win_ghost3e"
+    },
+    {
+      "id": 24,
+      "title": "Savior of Pac-Land",
+      "description": "Defeat Spooky in Spooky's Showdown and restore the Golden Fruit.",
+      "points": 50,
+      "type": "win",
+      "event": "beat_spooky"
+    },
+    {
+      "id": 25,
+      "title": "Maze Runner",
+      "description": "Complete any 3D Maze stage.",
+      "points": 10,
+      "event": "maze_complete"
+    },
+    {
+      "id": 26,
+      "title": "Perfectionist",
+      "description": "Reach 100% completion in any level.",
+      "points": 25,
+      "event": "level_100pct"
+    },
+    {
+      "id": 27,
+      "title": "Pac-Land Legend",
+      "description": "Clear every single campaign stage across all six worlds.",
+      "points": 25,
+      "event": "all_campaign_levels_beaten"
+    },
+    {
+      "id": 28,
+      "title": "Golden Fruit Master",
+      "description": "Achieve 100% completion across all 24 campaign levels.",
+      "points": 50,
+      "bonus": true,
+      "event": "master_100pct"
+    }
+  ]
+}
