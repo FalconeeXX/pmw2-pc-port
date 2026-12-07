@@ -45,6 +45,7 @@ Copy-Item (Join-Path $root "MODDING_GUIDE.md") (Join-Path $repoDir "MODDING_GUID
 Copy-Item (Join-Path $root ".gitignore") (Join-Path $repoDir ".gitignore")
 Copy-Item (Join-Path $root "pmw2_config.ini") (Join-Path $repoDir "pmw2_config.ini")
 Copy-Item (Join-Path $root "pmw2_config.toml") (Join-Path $repoDir "pmw2_config.toml")
+Copy-Item (Join-Path $root "recomplauncher.json") (Join-Path $repoDir "recomplauncher.json")
 
 $launcherFiles = @(
     "iso9660.h",
@@ -100,6 +101,7 @@ New-Item -ItemType Directory -Path $extraRuntimeDir -Force | Out-Null
 $extraFiles = @(
     "ps2xRuntime\include\pmw2_logger.h",
     "ps2xRuntime\include\pmw2_modding.h",
+    "ps2xRuntime\include\pmw2_perf_tap.h",
     "ps2xRuntime\include\runtime\gs\gs_gl_backend.h",
     "ps2xRuntime\src\lib\gs\gs_gl_backend.cpp",
     "ps2xRuntime\src\lib\vu\ps2_vu1_jit.h"

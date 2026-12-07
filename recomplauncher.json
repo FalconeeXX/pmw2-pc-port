@@ -1,0 +1,193 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Pac-Man World 2",
+  "repo": "FalconeeXX/pmw2-pc-port",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your disc image (.iso) of the Europe PAL PlayStation 2 release (SCES-50888), or its extracted folder containing SCES_508.88.",
+      "formats": [
+        { "type": "file", "extensions": ["iso"] },
+        { "type": "folder" }
+      ],
+      "check": {
+        "iso9660": "SCES_508.88",
+        "file": "SCES_508.88"
+      },
+      "extract": "iso9660",
+      "into": "game_data",
+      "contains": ["SCES_508.88", "LEVELS"]
+    }
+  ],
+  "start": {
+    "program": ["ps2EntryRunner.exe"],
+    "args": ["game_data/SCES_508.88"]
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [
+        { "path": "{install}/pmw2_config.ini" }
+      ],
+      "ensure": {
+        "target_fps": "60",
+        "gpu_backend": "1",
+        "enable_mods": "1"
+      },
+      "new": {
+        "width": "1920",
+        "height": "1080",
+        "target_fps": "60",
+        "fullscreen": "0",
+        "widescreen_stretch": "1",
+        "show_fps": "1",
+        "bilinear_filter": "1",
+        "gpu_backend": "1",
+        "gpu_scale": "2",
+        "enable_mods": "1",
+        "skip_intro_movies": "0",
+        "start_level": "-1",
+        "dump_archive_filelist": "0"
+      }
+    }
+  ],
+  "folders": {
+    "saves": [
+      { "path": "{install}/mc0" }
+    ],
+    "logs": [
+      { "path": "{install}/logs" }
+    ],
+    "mods": [
+      { "path": "{install}/mods" }
+    ]
+  },
+  "settings": [
+    {
+      "id": "window",
+      "label": "Window",
+      "group": "Display",
+      "help": "Fullscreen fills your display. Windowed uses the Window size setting.",
+      "choices": [
+        { "label": "Windowed", "set": { "fullscreen": "0" } },
+        { "label": "Fullscreen", "set": { "fullscreen": "1" } }
+      ],
+      "defaults": { "fullscreen": "0" }
+    },
+    {
+      "id": "window_size",
+      "label": "Window size",
+      "group": "Display",
+      "help": "The size of the game window in Windowed mode.",
+      "choices": [
+        { "label": "1280 x 720", "set": { "width": "1280", "height": "720" } },
+        { "label": "1600 x 900", "set": { "width": "1600", "height": "900" } },
+        { "label": "1920 x 1080", "set": { "width": "1920", "height": "1080" } },
+        { "label": "2560 x 1440", "set": { "width": "2560", "height": "1440" } }
+      ],
+      "defaults": { "width": "1920", "height": "1080", "fullscreen": "0" },
+      "when": { "fullscreen": "0" }
+    },
+    {
+      "id": "resolution",
+      "label": "Internal 3D resolution",
+      "group": "Display",
+      "help": "Internal OpenGL 3.3 render scale. 2x HD is crisp and fast; 3x renders at native 2K.",
+      "choices": [
+        { "label": "1x (PS2 512x448)", "set": { "gpu_scale": "1" } },
+        { "label": "2x HD", "set": { "gpu_scale": "2" } },
+        { "label": "3x 2K", "set": { "gpu_scale": "3" } }
+      ],
+      "defaults": { "gpu_scale": "2" }
+    },
+    {
+      "id": "aspect",
+      "label": "Aspect ratio",
+      "group": "Display",
+      "help": "16:9 widescreen fills modern monitors (also toggleable in-game with F9).",
+      "choices": [
+        { "label": "16:9 Widescreen", "set": { "widescreen_stretch": "1" } },
+        { "label": "4:3 Original", "set": { "widescreen_stretch": "0" } }
+      ],
+      "defaults": { "widescreen_stretch": "1" }
+    },
+    {
+      "id": "filter",
+      "label": "Texture filter",
+      "group": "Display",
+      "help": "Bilinear smooths pixels; Sharp keeps crisp nearest-neighbor edges.",
+      "choices": [
+        { "label": "Bilinear", "set": { "bilinear_filter": "1" } },
+        { "label": "Sharp", "set": { "bilinear_filter": "0" } }
+      ],
+      "defaults": { "bilinear_filter": "1" }
+    },
+    {
+      "id": "fps",
+      "label": "Show FPS overlay",
+      "group": "Display",
+      "help": "Shows FPS and resolution in the top-left corner (also toggleable in-game with F10).",
+      "choices": [
+        { "label": "On", "set": { "show_fps": "1" } },
+        { "label": "Off", "set": { "show_fps": "0" } }
+      ],
+      "defaults": { "show_fps": "1" }
+    },
+    {
+      "id": "intro",
+      "label": "Boot movies",
+      "group": "Gameplay",
+      "help": "Play or skip the boot logo and intro movies.",
+      "choices": [
+        { "label": "Play them", "set": { "skip_intro_movies": "0" } },
+        { "label": "Skip them", "set": { "skip_intro_movies": "1" } }
+      ],
+      "defaults": { "skip_intro_movies": "0" }
+    },
+    {
+      "id": "mods_enabled",
+      "label": "Custom mods",
+      "group": "Gameplay",
+      "help": "Load loose asset overrides and custom levels from the mods folder.",
+      "choices": [
+        { "label": "Enabled", "set": { "enable_mods": "1" } },
+        { "label": "Disabled", "set": { "enable_mods": "0" } }
+      ],
+      "defaults": { "enable_mods": "1" }
+    },
+    {
+      "id": "renderer",
+      "label": "Renderer backend",
+      "group": "Display",
+      "advanced": true,
+      "help": "Hardware OpenGL 3.3 is recommended; Software CPU is a fallback rasterizer.",
+      "choices": [
+        { "label": "OpenGL 3.3 GPU", "set": { "gpu_backend": "1" } },
+        { "label": "Software CPU", "set": { "gpu_backend": "0" } }
+      ],
+      "defaults": { "gpu_backend": "1" }
+    }
+  ],
+  "actions": [
+    {
+      "id": "saves",
+      "label": "Memory Card (mc0)",
+      "help": "Your PS2 Memory Card save files.",
+      "open": "saves"
+    },
+    {
+      "id": "mods",
+      "label": "Mods folder",
+      "help": "Drop unpacked asset overrides or custom level archives here.",
+      "open": "mods"
+    },
+    {
+      "id": "logs",
+      "label": "Logs folder",
+      "help": "Diagnostic logs and F12 screenshots.",
+      "open": "logs"
+    }
+  ]
+}

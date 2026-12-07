@@ -45,6 +45,7 @@ Copy-Item (Join-Path $root "MODDING_GUIDE.md") (Join-Path $repoDir "MODDING_GUID
 Copy-Item (Join-Path $root ".gitignore") (Join-Path $repoDir ".gitignore") -Force
 Copy-Item (Join-Path $root "pmw2_config.ini") (Join-Path $repoDir "pmw2_config.ini") -Force
 Copy-Item (Join-Path $root "pmw2_config.toml") (Join-Path $repoDir "pmw2_config.toml") -Force
+Copy-Item (Join-Path $root "recomplauncher.json") (Join-Path $repoDir "recomplauncher.json") -Force
 
 foreach ($lf in @("iso9660.h","pmw2_launcher.cpp","pmw2_launcher.manifest","pmw2_launcher.rc","build_launcher.bat","package_github_release.ps1","sync_and_release.ps1")) {
     Copy-Item (Join-Path $root "launcher\$lf") (Join-Path $repoDir "launcher\$lf") -Force
@@ -55,6 +56,7 @@ git -C (Join-Path $root "PS2Recomp") diff -- . ":(exclude)ps2xRuntime/src/runner
 $extraFiles = @(
     "ps2xRuntime\include\pmw2_logger.h",
     "ps2xRuntime\include\pmw2_modding.h",
+    "ps2xRuntime\include\pmw2_perf_tap.h",
     "ps2xRuntime\include\runtime\gs\gs_gl_backend.h",
     "ps2xRuntime\src\lib\gs\gs_gl_backend.cpp",
     "ps2xRuntime\src\lib\vu\ps2_vu1_jit.h"
@@ -90,6 +92,7 @@ Copy-Item (Join-Path $root "PMW2_Launcher.exe") $relDir
 Copy-Item (Join-Path $runnerDir "ps2EntryRunner.exe") $relDir
 foreach ($dll in $runtimeDlls) { Copy-Item (Join-Path $runnerDir $dll) $relDir }
 Copy-Item (Join-Path $root "pmw2_config.ini") $relDir
+Copy-Item (Join-Path $root "recomplauncher.json") $relDir
 Copy-Item (Join-Path $root "README_GITHUB.md") (Join-Path $relDir "README.md")
 Copy-Item (Join-Path $root "MODDING_GUIDE.md") $relDir
 Copy-Item (Join-Path $repoDir "LICENSE") $relDir
