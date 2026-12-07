@@ -177,6 +177,7 @@ private:
     uint32_t m_program = 0;
     uint32_t m_vao = 0;
     uint32_t m_vbo = 0;
+    size_t m_vboCapacity = 0;
     uint32_t m_whiteTex = 0;
     uint32_t m_transparentTex = 0;
     uint32_t m_feedbackTex = 0;
@@ -225,4 +226,26 @@ private:
     uint32_t m_batchBoundTex = 0;
     uint32_t m_batchFbp = 0xFFFFFFFFu;
     uint32_t m_batchFbw = 0;
+
+    // Per-command-list OpenGL state cache (strictly host GL thread, invalidated at executeCommandList/ClearFramebuffer)
+    struct GlStateCache
+    {
+        bool valid = false;
+        int sx0 = 0, sy0 = 0, sw = 0, sh = 0;
+        bool depthEnabled = false;
+        uint32_t depthFunc = 0;
+        bool depthMask = true;
+        uint32_t fbmsk = 0;
+        bool blendEnabled = false;
+        uint64_t alphaReg = 0;
+        float fbW = 0.0f, fbH = 0.0f;
+        int tme = -1, tfx = -1, tcc = -1, fst = -1;
+        uint16_t texW = 0, texH = 0;
+        uint64_t clamp = 0;
+        uint64_t testAlphaBits = 0;
+        int fogEnable = -1;
+        uint8_t fogR = 0, fogG = 0, fogB = 0;
+        float alphaScale = -1.0f;
+        uint32_t boundTex = 0xFFFFFFFFu;
+    } m_glCache;
 };

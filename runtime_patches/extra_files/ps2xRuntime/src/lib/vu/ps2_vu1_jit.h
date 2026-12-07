@@ -258,7 +258,9 @@ namespace ps2_vu_jit
                 e.loadBroadcastSt(2, kOffVf + ft * 16u + (op & 3u) * 4u);
                 e.mulps(1, 2); break;
             case 0x1Cu: e.loadBroadcastSt(2, kOffQ); e.mulps(1, 2); break;
+            case 0x1Du: e.loadBroadcastSt(2, kOffI); e.maxps(1, 2); break; // MAXi
             case 0x1Eu: e.loadBroadcastSt(2, kOffI); e.mulps(1, 2); break;
+            case 0x1Fu: e.loadBroadcastSt(2, kOffI); e.minps(1, 2); break; // MINIi
             case 0x20u: e.loadBroadcastSt(2, kOffQ); e.addps(1, 2); break;
             case 0x21u: e.loadBroadcastSt(2, kOffQ); e.mulps(1, 2); e.loadXmmSt(2, kOffAcc); e.addps(1, 2); break;
             case 0x22u: e.loadBroadcastSt(2, kOffI); e.addps(1, 2); break;
@@ -378,7 +380,9 @@ namespace ps2_vu_jit
             case 0x18u: case 0x19u: case 0x1Au: case 0x1Bu:
                 e.loadBroadcastSt(2, kOffVf + ft * 16u + (sp & 3u) * 4u); e.mulps(1, 2); break;
             case 0x1Cu: e.loadBroadcastSt(2, kOffQ); e.mulps(1, 2); break;
+            case 0x1Du: e.loadBroadcastSt(2, kOffI); e.maxps(1, 2); break; // MAXi
             case 0x1Eu: e.loadBroadcastSt(2, kOffI); e.mulps(1, 2); break;
+            case 0x1Fu: e.loadBroadcastSt(2, kOffI); e.minps(1, 2); break; // MINIi
             case 0x20u: e.loadBroadcastSt(2, kOffQ); e.addps(1, 2); break;
             case 0x21u: e.loadBroadcastSt(2, kOffQ); e.mulps(1, 2); e.loadXmmSt(2, kOffAcc); e.addps(1, 2); break;
             case 0x22u: e.loadBroadcastSt(2, kOffI); e.addps(1, 2); break;
@@ -658,6 +662,53 @@ namespace ps2_vu_jit
             case 0x3Bu: // WAITQ
             case 0x7Bu: // WAITP
                 return true;
+            case 0x3Cu: // MTIR (Move To Integer Register)
+            {
+                if (viT == 0u) return true;
+                const uint32_t comp = (instr >> 21) & 3u;
+                // movsx r10d, word ptr [rcx + kOffVf + vfS*16 + comp*4]
+                e.u8(0x44); e.u8(0x0F); e.u8(0xBF); e.u8(0x91); e.u32(kOffVf + vfS * 16u + comp * 4u);
+                // mov [rcx + kOffVi + viT*4], r10d
+                e.u8(0x44); e.u8(0x89); e.u8(0x91); e.u32(kOffVi + viT * 4u);
+                return true;
+            }
+            case 0x3Du: // MFIR (Move From Integer Register)
+            {
+                if (vfT == 0u || dest == 0u) return true;
+                // movsx r10d, word ptr [rcx + kOffVi + viS*4]
+                e.u8(0x44); e.u8(0x0F); e.u8(0xBF); e.u8(0x91); e.u32(kOffVi + viS * 4u);
+                // movd xmm1, r10d; pshufd xmm1, xmm1, 0
+                e.u8(0x66); e.u8(0x41); e.u8(0x0F); e.u8(0x6E); e.u8(0xCA);
+                e.u8(0x66); e.u8(0x0F); e.u8(0x70); e.u8(0xC9); e.u8(0x00);
+                e.storeDestSt(kOffVf + vfT * 16u, 1, dest);
+                return true;
+            }
+            case 0x3Eu: // ILWR
+            {
+                if (viT == 0u) return true;
+                const uint32_t comp = (dest & 0x8u) ? 0u : (dest & 0x4u) ? 1u : (dest & 0x2u) ? 2u : 3u;
+                e.computeVuAddrR10(viS, 0);
+                // movsx r10d, word ptr [rdx + r10 + comp*4]
+                e.u8(0x46); e.u8(0x0F); e.u8(0xBF); e.u8(0x54); e.u8(0x12); e.u8(static_cast<uint8_t>(comp * 4u));
+                e.u8(0x44); e.u8(0x89); e.u8(0x91); e.u32(kOffVi + viT * 4u);
+                return true;
+            }
+            case 0x3Fu: // ISWR
+            {
+                if (dest == 0u) return true;
+                e.computeVuAddrR10(viS, 0);
+                e.loadR11St32(kOffVi + viT * 4u);
+                e.u8(0x45); e.u8(0x0F); e.u8(0xB7); e.u8(0xDB); // movzx r11d, r11w
+                for (uint32_t c = 0u; c < 4u; ++c)
+                {
+                    if (dest & (8u >> c))
+                    {
+                        // mov dword ptr [rdx + r10 + c*4], r11d
+                        e.u8(0x46); e.u8(0x89); e.u8(0x5C); e.u8(0x12); e.u8(static_cast<uint8_t>(c * 4u));
+                    }
+                }
+                return true;
+            }
             case 0x64u: // MFP
                 if (vfT == 0u || dest == 0u) return true;
                 e.loadBroadcastSt(1, kOffP);
@@ -684,7 +735,7 @@ namespace ps2_vu_jit
         }
     }
 
-    // Check if upper & lower write/read the same VF register (shadowReg conflict).
+    // Check if upper writes a VF register that lower actually READS as a VF operand.
     inline bool hasVfShadowConflict(uint32_t upper, uint32_t lower, bool iBit)
     {
         if (iBit || lower == 0x8000033Cu || lower == 0u)
@@ -701,9 +752,48 @@ namespace ps2_vu_jit
         }
         if (uWrite == 0u)
             return false;
+
+        const uint8_t opHi = static_cast<uint8_t>((lower >> 25) & 0x7Fu);
         const uint8_t lFs = static_cast<uint8_t>((lower >> 11) & 0x1Fu);
         const uint8_t lFt = static_cast<uint8_t>((lower >> 16) & 0x1Fu);
-        return (uWrite == lFs || uWrite == lFt);
+        if (opHi == 0x01u) // SQ reads vfS only (viT is integer base register!)
+            return uWrite == lFs;
+        if (opHi == 0x40u)
+        {
+            const uint8_t funct = static_cast<uint8_t>(lower & 0x3Fu);
+            if (funct < 0x3Cu)
+                return false; // IADD/ISUB/IAND/IOR/IADDI: integer only
+            const uint8_t f2 = static_cast<uint8_t>((lower & 3u) | ((lower >> 4) & 0x7Cu));
+            switch (f2)
+            {
+            case 0x30u: // MOVE: reads vfS
+            case 0x31u: // MR32: reads vfS
+            case 0x35u: // SQI: reads vfS (viT is integer)
+            case 0x37u: // SQD: reads vfS (viT is integer)
+            case 0x3Cu: // MTIR: reads vfS
+                return uWrite == lFs;
+            case 0x38u: // DIV: reads vfS and vfT
+            case 0x3Au: // RSQRT: reads vfS and vfT
+                return uWrite == lFs || uWrite == lFt;
+            case 0x39u: // SQRT: reads vfT
+                return uWrite == lFt;
+            case 0x34u: // LQI
+            case 0x36u: // LQD
+            case 0x3Bu: // WAITQ
+            case 0x3Du: // MFIR
+            case 0x3Eu: // ILWR
+            case 0x3Fu: // ISWR
+            case 0x64u: // MFP
+            case 0x68u: // XTOP
+            case 0x69u: // XITOP
+            case 0x7Bu: // WAITP
+                return false;
+            default:
+                return uWrite == lFs || uWrite == lFt;
+            }
+        }
+        // LQ, ILW, ISW, IADDIU, ISUBIU, FC*, branches: no VF source operands
+        return false;
     }
 
     class Vu1JitCache
@@ -771,7 +861,7 @@ namespace ps2_vu_jit
             uint8_t prevDelayedVi = 0u;
             bool endedWithBranch = false;
 
-            while (emittedPairs < 96u && pc + 8u <= codeSize)
+            while (emittedPairs < 192u && pc + 8u <= codeSize)
             {
                 uint64_t rawPair = 0;
                 std::memcpy(&rawPair, vuCode + pc, 8);
@@ -782,23 +872,58 @@ namespace ps2_vu_jit
                 const bool dBit = ((upper >> 29) & 1u) != 0u;
                 const bool tBit = ((upper >> 28) & 1u) != 0u;
 
-                if (eBit || dBit || tBit)
+                if (dBit || tBit)
                     break;
                 if (hasVfShadowConflict(upper, lower, iBit))
                     break;
 
+                if (eBit)
+                {
+                    // Emit E-bit pair + its delay slot pair, then return (cycles | 0x80000000u) to signal clean halt!
+                    if (isBranchLower(lower, iBit))
+                        break;
+                    const uint32_t delayPc = (pc + 8u) & pcMask;
+                    if (delayPc + 8u > codeSize) break;
+                    uint64_t delayRaw = 0;
+                    std::memcpy(&delayRaw, vuCode + delayPc, 8);
+                    const uint32_t dLower = static_cast<uint32_t>(delayRaw);
+                    const uint32_t dUpper = static_cast<uint32_t>(delayRaw >> 32);
+                    const bool dIBit = ((dUpper >> 31) & 1u) != 0u;
+                    if (((dUpper >> 28) & 7u) != 0u || isBranchLower(dLower, dIBit) || hasVfShadowConflict(dUpper, dLower, dIBit))
+                        break;
+
+                    const size_t savedPos = e.pos;
+                    if (!emitUpper(e, upper) || !emitLowerNonBranch(e, lower, iBit) ||
+                        !emitUpper(e, dUpper) || !emitLowerNonBranch(e, dLower, dIBit))
+                    {
+                        e.pos = savedPos;
+                        break;
+                    }
+                    emittedPairs += 2u;
+                    // add eax, emittedPairs; or eax, 0x80000000; mov [rcx+kOffPc], (pc+16)&pcMask; ret
+                    e.u8(0x05); e.u32(emittedPairs);
+                    e.u8(0x0D); e.u32(0x80000000u);
+                    e.storeImm32St(kOffPc, (pc + 16u) & pcMask);
+                    e.u8(0xC3);
+                    endedWithBranch = true;
+                    break;
+                }
+
                 if (isBranchLower(lower, iBit))
                 {
-                    // Only JIT direct conditional/unconditional branches (B, IBEQ, IBNE, IBLTZ, IBGTZ, IBLEZ, IBGEZ)
+                    // JIT B, BAL, JR, JALR, IBEQ, IBNE, IBLTZ, IBGTZ, IBLEZ, IBGEZ
                     const uint8_t opHi = static_cast<uint8_t>((lower >> 25) & 0x7Fu);
                     const uint8_t viS = static_cast<uint8_t>((lower >> 11) & 0xFu);
                     const uint8_t viT = static_cast<uint8_t>((lower >> 16) & 0xFu);
                     const bool isCond = (opHi == 0x28u || opHi == 0x29u || (opHi >= 0x2Cu && opHi <= 0x2Fu));
-                    const bool isUncond = (opHi == 0x20u);
-                    if (!isCond && !isUncond)
+                    const bool isUncond = (opHi == 0x20u || opHi == 0x21u);
+                    const bool isIndirect = (opHi == 0x24u || opHi == 0x25u);
+                    if (!isCond && !isUncond && !isIndirect)
                         break;
                     // Avoid branch-delay VI hazard by exiting before this pair
-                    if (prevDelayedVi != 0u && (prevDelayedVi == viS || ((opHi == 0x28u || opHi == 0x29u) && prevDelayedVi == viT)))
+                    if (prevDelayedVi != 0u &&
+                        (((isCond || isIndirect) && prevDelayedVi == viS) ||
+                         ((opHi == 0x28u || opHi == 0x29u) && prevDelayedVi == viT)))
                         break;
 
                     // Verify delay slot pair is JIT-able and has no E/D/T/branch/shadow
@@ -815,8 +940,22 @@ namespace ps2_vu_jit
                     const size_t savedPos = e.pos;
                     if (!emitUpper(e, upper)) { e.pos = savedPos; break; }
 
-                    // Evaluate branch condition into R10B (1 = taken, 0 = not taken) BEFORE delay slot!
-                    if (isCond)
+                    // Evaluate branch target/condition BEFORE delay slot!
+                    if (isIndirect)
+                    {
+                        // target = ((uint16_t)vi[viS] * 8) & pcMask -> save in [rcx + branchTarget]
+                        e.loadR10St32(kOffVi + viS * 4u);
+                        e.u8(0x41); e.u8(0xC1); e.u8(0xE2); e.u8(0x03); // shl r10d, 3
+                        e.u8(0x41); e.u8(0x81); e.u8(0xE2); e.u32(pcMask); // and r10d, pcMask
+                        e.u8(0x44); e.u8(0x89); e.u8(0x91); e.u32(static_cast<uint32_t>(offsetof(VU1State, branchTarget)));
+                        if (opHi == 0x25u && viT != 0u) // JALR link
+                            e.storeImm32St(kOffVi + viT * 4u, (pc + 16u) >> 3);
+                    }
+                    else if (opHi == 0x21u && viT != 0u) // BAL link
+                    {
+                        e.storeImm32St(kOffVi + viT * 4u, (pc + 16u) >> 3);
+                    }
+                    else if (isCond)
                     {
                         e.loadR10St32(kOffVi + viS * 4u);
                         if (opHi == 0x28u || opHi == 0x29u)
@@ -835,8 +974,6 @@ namespace ps2_vu_jit
                         else if (opHi == 0x2Du) setcc = 0x9Fu; // setg
                         else if (opHi == 0x2Eu) setcc = 0x9Eu; // setle
                         else if (opHi == 0x2Fu) setcc = 0x9Du; // setge
-                        // Save taken flag in XMM5 low byte? Better: push/pop? No! Use memory? No!
-                        // Emit into high bit of EAX? No, EAX is cycle count. Use [rcx + offsetof(VU1State, branchPending)]!
                         e.u8(0x0F); e.u8(setcc); e.u8(0x81); e.u32(static_cast<uint32_t>(offsetof(VU1State, branchPending)));
                     }
 
@@ -855,9 +992,15 @@ namespace ps2_vu_jit
                     const uint32_t targetPc = (pc + 8u + static_cast<uint32_t>(imm11 * 8)) & pcMask;
                     const uint32_t fallPc = (pc + 16u) & pcMask;
 
-                    if (isUncond)
+                    if (isIndirect)
                     {
-                        if (targetPc == entryPc)
+                        e.loadR10St32(static_cast<uint32_t>(offsetof(VU1State, branchTarget)));
+                        e.u8(0x44); e.u8(0x89); e.u8(0x91); e.u32(kOffPc);
+                        e.u8(0xC3); // ret
+                    }
+                    else if (isUncond)
+                    {
+                        if (opHi == 0x20u && targetPc == entryPc)
                         {
                             // cmp eax, r9d; jb loopHeadOff
                             e.u8(0x44); e.u8(0x39); e.u8(0xC8);
