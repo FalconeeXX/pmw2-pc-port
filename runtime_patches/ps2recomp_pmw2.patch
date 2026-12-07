@@ -288,10 +288,18 @@ index 65be538..f778104 100644
  
  // Additional VU0 operations
 diff --git a/ps2xRuntime/include/runtime/ee_scheduler.h b/ps2xRuntime/include/runtime/ee_scheduler.h
-index cfacd16..2df5ae8 100644
+index cfacd16..c2a85ee 100644
 --- a/ps2xRuntime/include/runtime/ee_scheduler.h
 +++ b/ps2xRuntime/include/runtime/ee_scheduler.h
-@@ -338,6 +338,8 @@ public:
+@@ -271,6 +271,7 @@ public:
+     // in its scheduler than in IRX code. One IOP time slice (256 IOP cycles) per batch keeps the
+     // processors within a few microseconds of each other.
+     static constexpr uint64_t kIopBatchEeCycles = 2048ull;
++    static constexpr uint64_t kTimerBatchEeCycles = 512ull;
+ 
+     explicit EeScheduler(PS2Runtime &runtime);
+     ~EeScheduler();
+@@ -338,6 +339,8 @@ public:
      int setIrqCauseEnabled(bool dmac, uint32_t cause, bool enabled);
      void dispatchIrq(bool dmac, uint32_t cause);
      void setVSyncFlag(uint32_t flagAddress, uint32_t tickAddress);
@@ -300,7 +308,7 @@ index cfacd16..2df5ae8 100644
      [[nodiscard]] uint64_t currentVSyncTick() const noexcept;
      uint32_t setGsVSyncCallback(uint32_t callback, uint32_t gp, uint32_t sp);
  
-@@ -363,7 +365,7 @@ public:
+@@ -363,7 +366,7 @@ public:
      void bindMainContextForSyscall(R5900Context &ctx, uint8_t *rdram);
  
      [[nodiscard]] EeKernelSnapshot snapshot() const;
@@ -309,7 +317,23 @@ index cfacd16..2df5ae8 100644
  
  private:
      struct ScheduledEvent
-@@ -450,6 +452,7 @@ private:
+@@ -376,6 +379,7 @@ private:
+ 
+     void assertExecutor() const;
+     void advanceGuestCycles(uint32_t cycles) noexcept;
++    void flushEeTimers() noexcept;
+     void flushIopCycles() noexcept;
+     [[nodiscard]] int allocateThreadId();
+     GuestThread &acquireInvocationThread();
+@@ -434,6 +438,7 @@ private:
+     uint32_t m_pendingEeTimerInterrupts = 0;
+     uint64_t m_eeCycle = 0;
+     uint64_t m_iopPendingEeCycles = 0;
++    uint64_t m_timerPendingEeCycles = 0;
+     uint64_t m_sliceEndCycle = kDefaultTimeSliceCycles;
+     std::thread::id m_executorThread{};
+     std::atomic<bool> m_running{false};
+@@ -450,6 +455,7 @@ private:
      uint64_t m_eventSequence = 0;
      uint64_t m_invocationSequence = 0;
      uint64_t m_vsyncTick = 0;
@@ -317,7 +341,7 @@ index cfacd16..2df5ae8 100644
      uint32_t m_vsyncFlagAddress = 0;
      uint32_t m_vsyncTickAddress = 0;
      uint32_t m_gsVSyncCallback = 0;
-@@ -461,4 +464,5 @@ private:
+@@ -461,4 +467,5 @@ private:
      mutable std::mutex m_snapshotMutex;
      EeKernelSnapshot m_snapshot;
      uint64_t m_snapshotSequence = 0;
@@ -434,6 +458,22 @@ index 2012083..953df03 100644
  
      void drain();
      bool empty() const { return m_queue.empty(); }
+diff --git a/ps2xRuntime/include/runtime/gs/ps2_gs_memory.h b/ps2xRuntime/include/runtime/gs/ps2_gs_memory.h
+index b27b099..6e21fcd 100644
+--- a/ps2xRuntime/include/runtime/gs/ps2_gs_memory.h
++++ b/ps2xRuntime/include/runtime/gs/ps2_gs_memory.h
+@@ -608,6 +608,11 @@ namespace GSMem
+ 
+ 	void WriteNull(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 value);
+ 
++	// Fast row-batched pixel upload directly using the local page tables (eliminates per-pixel indirect calls).
++	// Returns true if psm was handled; updates column and row in place.
++	bool UploadLinearRect(u8* data, u32 bp, u32 bw, u32 psm, u32 dsax, u32 dsay, u32 rrw,
++	                      u32& column, u32& row, const u8* src, u32 numPixels);
++
+ 	u32 ReadCT32(u8* data, u32 bp, u32 bw, u32 x, u32 y);
+ 	u32 ReadZ32(u8* data, u32 bp, u32 bw, u32 x, u32 y);
+ 
 diff --git a/ps2xRuntime/include/runtime/ps2_memory.h b/ps2xRuntime/include/runtime/ps2_memory.h
 index 09f3d9c..c8d27e5 100644
 --- a/ps2xRuntime/include/runtime/ps2_memory.h
@@ -572,10 +612,14 @@ index 67c8184..e418081 100644
  
  #endif
 diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
-index 2ded06e..70cb615 100644
+index 2ded06e..180b7b5 100644
 --- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
 +++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
-@@ -5,10 +5,23 @@
+@@ -2,13 +2,27 @@
+ 
+ #include "ps2_log.h"
+ #include "ps2_runtime_macros.h"
++#include "pmw2_perf_tap.h"
  
  #include <algorithm>
  #include <cassert>
@@ -599,7 +643,7 @@ index 2ded06e..70cb615 100644
  
  namespace
  {
-@@ -33,10 +46,98 @@ namespace
+@@ -33,10 +47,143 @@ namespace
      constexpr uint32_t WEF_CLEAR = 0x10u;
      constexpr uint32_t WEF_CLEAR_ALL = 0x20u;
      constexpr auto kVBlankPeriod = std::chrono::microseconds(16667);
@@ -616,6 +660,27 @@ index 2ded06e..70cb615 100644
 +        Fn endFn = nullptr;
 +        ScopedWinTimerResolution()
 +        {
++            // Opt out of Windows 11 EcoQoS and background timer-resolution throttling so
++            // timeBeginPeriod(1) stays honored even when the game window loses focus.
++            if (HMODULE k32 = GetModuleHandleA("kernel32.dll"))
++            {
++                using SetProcInfoFn = BOOL(WINAPI *)(HANDLE, int, LPVOID, DWORD);
++                auto setProcInfo = reinterpret_cast<SetProcInfoFn>(GetProcAddress(k32, "SetProcessInformation"));
++                if (setProcInfo)
++                {
++                    struct WinPowerThrottlingState
++                    {
++                        ULONG Version;
++                        ULONG ControlMask;
++                        ULONG StateMask;
++                    };
++                    WinPowerThrottlingState pts{};
++                    pts.Version = 1u;
++                    pts.ControlMask = 0x1u | 0x4u; // EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION
++                    pts.StateMask = 0u;
++                    setProcInfo(GetCurrentProcess(), 4 /* ProcessPowerThrottling */, &pts, sizeof(pts));
++                }
++            }
 +            mod = LoadLibraryA("winmm.dll");
 +            if (mod)
 +            {
@@ -664,17 +729,33 @@ index 2ded06e..70cb615 100644
 +        uint64_t iopCalls = 0;
 +        uint64_t timerCalls = 0;
 +        uint64_t timerSampleCount = 0;
++        Clock::time_point tapLast = Clock::now();
++        Clock::duration tapIop{};
++        Clock::duration tapIdle{};
++        Clock::duration tapPace{};
 +
 +        void report(uint64_t vblank)
 +        {
 +            const auto now = Clock::now();
-+            const auto interval = now - started;
-+            if (interval < std::chrono::seconds(5))
-+                return;
 +            const auto millis = [](Clock::duration duration)
 +            {
 +                return std::chrono::duration<double, std::milli>(duration).count();
 +            };
++            if (pmw2_perf_tap::tap().isActive() && (now - tapLast) >= std::chrono::milliseconds(250))
++            {
++                pmw2_perf_tap::tap().recordEeSlice(
++                    millis(now - tapLast),
++                    millis(iop - tapIop),
++                    millis(idleWait - tapIdle),
++                    millis(pacedWait - tapPace));
++                tapLast = now;
++                tapIop = iop;
++                tapIdle = idleWait;
++                tapPace = pacedWait;
++            }
++            const auto interval = now - started;
++            if (interval < std::chrono::seconds(5))
++                return;
 +            const double timerMs = timerSampleCount == 0 ? 0.0 :
 +                millis(timerSamples) * static_cast<double>(timerCalls) / static_cast<double>(timerSampleCount);
 +            std::fprintf(stderr,
@@ -682,6 +763,14 @@ index 2ded06e..70cb615 100644
 +                         static_cast<unsigned long long>(vblank), millis(interval), millis(iop),
 +                         static_cast<unsigned long long>(iopCalls), timerMs,
 +                         static_cast<unsigned long long>(timerSampleCount), millis(pacedWait), millis(idleWait));
++            if (pmw2_perf_tap::tap().isActive() && now > tapLast)
++            {
++                pmw2_perf_tap::tap().recordEeSlice(
++                    millis(now - tapLast),
++                    millis(iop - tapIop),
++                    millis(idleWait - tapIdle),
++                    millis(pacedWait - tapPace));
++            }
 +            *this = EeTiming{};
 +        }
 +    };
@@ -698,7 +787,15 @@ index 2ded06e..70cb615 100644
      constexpr uint64_t microsecondsToEeCycles(uint64_t microseconds)
      {
          return (microseconds * EeScheduler::kEeClockHz + 999999ull) / 1000000ull;
-@@ -127,6 +228,7 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
+@@ -114,6 +261,7 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
+     m_pendingEeTimerInterrupts = 0u;
+     m_eeCycle = 0u;
+     m_iopPendingEeCycles = 0u;
++    m_timerPendingEeCycles = 0u;
+     m_sliceEndCycle = kDefaultTimeSliceCycles;
+     m_stopRequested.store(false, std::memory_order_release);
+     m_checkpointPending.store(false, std::memory_order_release);
+@@ -127,6 +275,7 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
      m_eventSequence = 0;
      m_invocationSequence = 0;
      m_vsyncTick = 0;
@@ -706,7 +803,7 @@ index 2ded06e..70cb615 100644
      m_vsyncFlagAddress = 0;
      m_vsyncTickAddress = 0;
      m_gsVSyncCallback = 0;
-@@ -151,7 +253,7 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
+@@ -151,7 +300,7 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
      scheduleEvent(m_eeCycle + kVBlankPeriodCycles,
                    std::chrono::steady_clock::now() + kVBlankPeriod,
                    EeEvent{EeEventType::VBlankStart, 0, 0});
@@ -715,7 +812,7 @@ index 2ded06e..70cb615 100644
  }
  
  void EeScheduler::run()
-@@ -335,7 +437,7 @@ void EeScheduler::run()
+@@ -335,7 +484,7 @@ void EeScheduler::run()
      m_guestExecuting.store(false, std::memory_order_release);
      m_running.store(false, std::memory_order_release);
      copyMainContextToRuntime();
@@ -724,23 +821,80 @@ index 2ded06e..70cb615 100644
  }
  
  void EeScheduler::requestStop()
-@@ -409,7 +511,15 @@ void EeScheduler::advanceGuestCycles(uint32_t cycles) noexcept
+@@ -363,7 +512,25 @@ void EeScheduler::postEvent(EeEvent event)
+ 
+ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
  {
-     const uint64_t elapsed = std::max<uint64_t>(1u, cycles);
-     m_eeCycle += elapsed;
+-    advanceGuestCycles(cycles);
++    const uint64_t elapsed = std::max<uint64_t>(1u, cycles);
++    m_eeCycle += elapsed;
++    m_iopPendingEeCycles += elapsed;
++    m_timerPendingEeCycles += elapsed;
++
++    if (__builtin_expect(m_timerPendingEeCycles < kTimerBatchEeCycles &&
++                         m_iopPendingEeCycles < kIopBatchEeCycles &&
++                         m_eeCycle < m_sliceEndCycle, 1))
++    {
++        const uint64_t nextEventCycle = m_nextDeadlineCycle.load(std::memory_order_relaxed);
++        if (__builtin_expect(!m_checkpointPending.load(std::memory_order_relaxed) &&
++                             !m_stopRequested.load(std::memory_order_relaxed) &&
++                             (nextEventCycle == 0u || m_eeCycle < nextEventCycle), 1))
++        {
++            return false;
++        }
++    }
++
++    flushEeTimers();
+     if (m_iopPendingEeCycles >= kIopBatchEeCycles)
+     {
+         flushIopCycles();
+@@ -405,27 +572,55 @@ void EeScheduler::accountCycles(uint32_t cycles) noexcept
+     flushIopCycles();
+ }
+ 
+-void EeScheduler::advanceGuestCycles(uint32_t cycles) noexcept
++void EeScheduler::flushEeTimers() noexcept
+ {
+-    const uint64_t elapsed = std::max<uint64_t>(1u, cycles);
+-    m_eeCycle += elapsed;
+-    m_pendingEeTimerInterrupts |= m_runtime.memory().advanceEeTimers(elapsed);
+-    m_iopPendingEeCycles += elapsed;
++    if (m_timerPendingEeCycles == 0u)
++    {
++        return;
++    }
++    const uint64_t pending = m_timerPendingEeCycles;
++    m_timerPendingEeCycles = 0u;
 +    EeTiming *timing = eeTiming();
 +    const bool sample = timing && ((++timing->timerCalls & 255u) == 0u);
 +    const auto started = sample ? EeTiming::Clock::now() : EeTiming::Clock::time_point{};
-     m_pendingEeTimerInterrupts |= m_runtime.memory().advanceEeTimers(elapsed);
++    m_pendingEeTimerInterrupts |= m_runtime.memory().advanceEeTimers(pending);
 +    if (sample)
 +    {
 +        timing->timerSamples += EeTiming::Clock::now() - started;
 +        ++timing->timerSampleCount;
 +    }
-     m_iopPendingEeCycles += elapsed;
      if (m_pendingEeTimerInterrupts != 0u)
      {
-@@ -425,7 +535,14 @@ void EeScheduler::flushIopCycles() noexcept
+         m_checkpointPending.store(true, std::memory_order_release);
+     }
+ }
+ 
++void EeScheduler::advanceGuestCycles(uint32_t cycles) noexcept
++{
++    const uint64_t elapsed = std::max<uint64_t>(1u, cycles);
++    m_eeCycle += elapsed;
++    m_iopPendingEeCycles += elapsed;
++    m_timerPendingEeCycles += elapsed;
++    flushEeTimers();
++}
++
+ void EeScheduler::flushIopCycles() noexcept
+ {
++    flushEeTimers();
+     if (m_iopPendingEeCycles == 0u)
+     {
+         return;
      }
      const uint64_t pending = m_iopPendingEeCycles;
      m_iopPendingEeCycles = 0u;
@@ -755,7 +909,7 @@ index 2ded06e..70cb615 100644
  }
  
  bool EeScheduler::isExecutingGuest() const noexcept
-@@ -1332,6 +1449,11 @@ void EeScheduler::setVSyncFlag(uint32_t flagAddress, uint32_t tickAddress)
+@@ -1332,6 +1527,11 @@ void EeScheduler::setVSyncFlag(uint32_t flagAddress, uint32_t tickAddress)
      }
  }
  
@@ -767,7 +921,7 @@ index 2ded06e..70cb615 100644
  uint64_t EeScheduler::currentVSyncTick() const noexcept
  {
      return m_vsyncTick;
-@@ -1510,8 +1632,15 @@ EeKernelSnapshot EeScheduler::snapshot() const
+@@ -1510,8 +1710,15 @@ EeKernelSnapshot EeScheduler::snapshot() const
      return m_snapshot;
  }
  
@@ -784,7 +938,7 @@ index 2ded06e..70cb615 100644
      EeKernelSnapshot next{};
      next.sequence = ++m_snapshotSequence;
      next.eeCycle = m_eeCycle;
-@@ -1715,7 +1844,7 @@ void EeScheduler::blockCurrent(EeWaitState wait)
+@@ -1715,7 +1922,7 @@ void EeScheduler::blockCurrent(EeWaitState wait)
      self->wait = std::move(wait);
      self->status = self->suspendCount == 0 ? EeThreadStatus::Waiting : EeThreadStatus::WaitingSuspended;
      m_currentThreadId = 0;
@@ -793,7 +947,7 @@ index 2ded06e..70cb615 100644
      throw EeDispatcherTransfer{};
  }
  
-@@ -1810,6 +1939,25 @@ void EeScheduler::processDueDeadlines()
+@@ -1810,6 +2017,25 @@ void EeScheduler::processDueDeadlines()
          {
              std::unique_lock lock(m_eventMutex);
              const auto now = std::chrono::steady_clock::now();
@@ -819,7 +973,7 @@ index 2ded06e..70cb615 100644
              for (const ScheduledEvent &item : m_deadlines)
              {
                  if (item.deadlineCycle <= m_eeCycle &&
-@@ -1828,9 +1976,13 @@ void EeScheduler::processDueDeadlines()
+@@ -1828,9 +2054,13 @@ void EeScheduler::processDueDeadlines()
  
              if (now < pacingDeadline)
              {
@@ -836,7 +990,7 @@ index 2ded06e..70cb615 100644
                  if (!m_events.empty() || m_stopRequested.load(std::memory_order_acquire))
                  {
                      updateNextDeadline();
-@@ -1880,12 +2032,13 @@ void EeScheduler::processDueDeadlines()
+@@ -1880,12 +2110,13 @@ void EeScheduler::processDueDeadlines()
                  // backlog of past deadlines that fire back-to-back once the load drops, running
                  // the game faster than real time until the debt is repaid.
                  const auto now = std::chrono::steady_clock::now();
@@ -853,7 +1007,7 @@ index 2ded06e..70cb615 100644
                                EeEvent{EeEventType::VBlankStart, 0, 0});
              }
              processEvent(scheduled.event);
-@@ -1902,6 +2055,11 @@ void EeScheduler::processEvent(const EeEvent &event)
+@@ -1902,6 +2133,11 @@ void EeScheduler::processEvent(const EeEvent &event)
          break;
      case EeEventType::VBlankStart:
          ++m_vsyncTick;
@@ -865,7 +1019,7 @@ index 2ded06e..70cb615 100644
          m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
          if ((m_vsyncTick & 1u) != 0u)
          {
-@@ -2070,9 +2228,13 @@ void EeScheduler::waitForEvent()
+@@ -2070,9 +2306,13 @@ void EeScheduler::waitForEvent()
          }
      }
  
@@ -2576,7 +2730,7 @@ index 401e53e..44b1fc4 100644
              const uint64_t smode2 =
                  (static_cast<uint64_t>(interlaced) & 0x1ull) |
 diff --git a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
-index 010bda4..c90c74e 100644
+index 010bda4..702a367 100644
 --- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
 +++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
 @@ -78,6 +78,10 @@ namespace
@@ -2823,11 +2977,11 @@ index 010bda4..c90c74e 100644
 -            std::min<uint32_t>(totalPixels, m_transferState.copiedPixels + count);
 +        m_texturePageCache.Snapshot(m_vram);
 +    }
-+
-+    const auto writeFn = m_writeVramFuncs[dpsm & 0x3Fu];
-+    uint8_t *vram = m_vram;
  
 -        if (m_transferState.copiedPixels >= totalPixels)
++    const auto writeFn = m_writeVramFuncs[dpsm & 0x3Fu];
++    uint8_t *vram = m_vram;
++
 +    auto commitState = [&]()
 +    {
 +        m_transferState.copiedPixels = copiedPixels;
@@ -2872,7 +3026,7 @@ index 010bda4..c90c74e 100644
          };
  
          if (m_uploadCarryBytes != 0u)
-@@ -3866,15 +3949,55 @@ void GSCpuBackend::UploadImageNow(const uint8_t *data, uint32_t sizeBytes)
+@@ -3866,15 +3949,61 @@ void GSCpuBackend::UploadImageNow(const uint8_t *data, uint32_t sizeBytes)
              if (m_uploadCarryBytes < bytesPerPixel)
                  return;
              m_uploadCarryBytes = 0u;
@@ -2891,12 +3045,15 @@ index 010bda4..c90c74e 100644
 -            writeDirectPixel(data + offset);
 -            offset += bytesPerPixel;
 +            const uint8_t *src = data + offset;
-+            for (uint32_t i = 0; i < count; ++i)
++            if (!GSMem::UploadLinearRect(vram, dbp, dbw, dpsm, dsax, dsay, rrw, column, row, src, count))
 +            {
-+                uint32_t val;
-+                std::memcpy(&val, src + i * 4u, 4u);
-+                writeFn(vram, dbp, dbw, dsax + column, dsay + row, val);
-+                if (++column >= rrw) { column = 0u; ++row; }
++                for (uint32_t i = 0; i < count; ++i)
++                {
++                    uint32_t val;
++                    std::memcpy(&val, src + i * 4u, 4u);
++                    writeFn(vram, dbp, dbw, dsax + column, dsay + row, val);
++                    if (++column >= rrw) { column = 0u; ++row; }
++                }
 +            }
 +            copiedPixels += count;
 +            offset += count * 4u;
@@ -2904,12 +3061,15 @@ index 010bda4..c90c74e 100644
 +        else if (bytesPerPixel == 2u)
 +        {
 +            const uint8_t *src = data + offset;
-+            for (uint32_t i = 0; i < count; ++i)
++            if (!GSMem::UploadLinearRect(vram, dbp, dbw, dpsm, dsax, dsay, rrw, column, row, src, count))
 +            {
-+                uint16_t val;
-+                std::memcpy(&val, src + i * 2u, 2u);
-+                writeFn(vram, dbp, dbw, dsax + column, dsay + row, val);
-+                if (++column >= rrw) { column = 0u; ++row; }
++                for (uint32_t i = 0; i < count; ++i)
++                {
++                    uint16_t val;
++                    std::memcpy(&val, src + i * 2u, 2u);
++                    writeFn(vram, dbp, dbw, dsax + column, dsay + row, val);
++                    if (++column >= rrw) { column = 0u; ++row; }
++                }
 +            }
 +            copiedPixels += count;
 +            offset += count * 2u;
@@ -2932,7 +3092,7 @@ index 010bda4..c90c74e 100644
          if (m_transferState.direction == 0u && offset < sizeBytes)
          {
              m_uploadCarryBytes = sizeBytes - offset;
-@@ -3883,39 +4006,36 @@ void GSCpuBackend::UploadImageNow(const uint8_t *data, uint32_t sizeBytes)
+@@ -3883,39 +4012,47 @@ void GSCpuBackend::UploadImageNow(const uint8_t *data, uint32_t sizeBytes)
          return;
      }
  
@@ -2941,7 +3101,7 @@ index 010bda4..c90c74e 100644
      {
 -        switch (dpsm)
 +        const uint32_t count = std::min<uint32_t>(sizeBytes, totalPixels - copiedPixels);
-+        for (uint32_t i = 0; i < count; ++i)
++        if (!GSMem::UploadLinearRect(vram, dbp, dbw, dpsm, dsax, dsay, rrw, column, row, data, count))
          {
 -        case GS_PSM_T8:
 -        case GS_PSM_T8H:
@@ -2951,9 +3111,28 @@ index 010bda4..c90c74e 100644
 -        case GS_PSM_T4:
 -        case GS_PSM_T4HL:
 -        case GS_PSM_T4HH:
-+            writeFn(vram, dbp, dbw, dsax + column, dsay + row, data[i]);
-+            if (++column >= rrw) { column = 0u; ++row; }
-+        }
+-        {
+-            const uint8_t packed = data[offset++];
+-            const uint32_t firstPixel = m_transferState.copiedPixels;
+-            WriteVramUnlocked(dpsm, dbp, dbw,
+-                              dsax + column,
+-                              m_transfer.trxpos.dsay + row,
+-                              packed & 0x0Fu);
+-            if (firstPixel + 1u < m_transferState.totalPixels)
++            for (uint32_t i = 0; i < count; ++i)
+             {
+-                const bool wraps = column + 1u >= rrw;
+-                WriteVramUnlocked(dpsm, dbp, dbw,
+-                                  dsax + (wraps ? column + 1u - rrw : column + 1u),
+-                                  m_transfer.trxpos.dsay + (wraps ? row + 1u : row),
+-                                  (packed >> 4u) & 0x0Fu);
++                writeFn(vram, dbp, dbw, dsax + column, dsay + row, data[i]);
++                if (++column >= rrw) { column = 0u; ++row; }
+             }
+-            advancePixel(std::min<uint32_t>(2u, m_transferState.totalPixels - firstPixel));
+-            break;
+         }
+-        default:
 +        copiedPixels += count;
 +        commitState();
 +        return;
@@ -2961,41 +3140,33 @@ index 010bda4..c90c74e 100644
 +
 +    if (dpsm == GS_PSM_T4 || dpsm == GS_PSM_T4HL || dpsm == GS_PSM_T4HH)
 +    {
++        const uint32_t availPx = sizeBytes * 2u;
++        const uint32_t count = std::min<uint32_t>(availPx, totalPixels - copiedPixels);
++        if (dpsm == GS_PSM_T4 && GSMem::UploadLinearRect(vram, dbp, dbw, dpsm, dsax, dsay, rrw, column, row, data, count))
++        {
++            copiedPixels += count;
++            commitState();
+             return;
+         }
 +        while (offset < sizeBytes && copiedPixels < totalPixels)
-         {
-             const uint8_t packed = data[offset++];
--            const uint32_t firstPixel = m_transferState.copiedPixels;
--            WriteVramUnlocked(dpsm, dbp, dbw,
--                              dsax + column,
--                              m_transfer.trxpos.dsay + row,
--                              packed & 0x0Fu);
--            if (firstPixel + 1u < m_transferState.totalPixels)
++        {
++            const uint8_t packed = data[offset++];
 +            writeFn(vram, dbp, dbw, dsax + column, dsay + row, packed & 0x0Fu);
 +            ++copiedPixels;
 +            if (++column >= rrw) { column = 0u; ++row; }
 +            if (copiedPixels < totalPixels)
-             {
--                const bool wraps = column + 1u >= rrw;
--                WriteVramUnlocked(dpsm, dbp, dbw,
--                                  dsax + (wraps ? column + 1u - rrw : column + 1u),
--                                  m_transfer.trxpos.dsay + (wraps ? row + 1u : row),
--                                  (packed >> 4u) & 0x0Fu);
++            {
 +                writeFn(vram, dbp, dbw, dsax + column, dsay + row, (packed >> 4u) & 0x0Fu);
 +                ++copiedPixels;
 +                if (++column >= rrw) { column = 0u; ++row; }
-             }
--            advancePixel(std::min<uint32_t>(2u, m_transferState.totalPixels - firstPixel));
--            break;
--        }
--        default:
--            return;
-         }
++            }
++        }
 +        commitState();
 +        return;
      }
  }
  
-@@ -4269,15 +4389,16 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
+@@ -4269,15 +4406,16 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
          usedPreferred = false;
          if (allowPreferred && request.hasPreferredSource && request.preferredDestFbp == displayFrame.fbp &&
              (request.preferredSource.fbw != 0u || request.preferredSource.fbp != displayFrame.fbp) &&
@@ -3015,7 +3186,7 @@ index 010bda4..c90c74e 100644
          {
              for (const GSFrameReg &candidate : request.contextFrames)
              {
-@@ -4286,7 +4407,7 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
+@@ -4286,7 +4424,7 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
                  std::vector<uint8_t> candidatePixels;
                  if (!CopyFrameToHostRgba(candidate, width, height, candidatePixels, preserveAlpha, true, true, 0u, 0u))
                      continue;
@@ -3381,6 +3552,87 @@ index 9281d5f..422316a 100644
      {
          m_preferredDisplaySourceFrame = {ctx.tex0.tbp0, ctx.tex0.tbw, ctx.tex0.psm, 0u};
          m_preferredDisplayDestFbp = ctx.frame.fbp;
+diff --git a/ps2xRuntime/src/lib/gs/ps2_gs_memory.cpp b/ps2xRuntime/src/lib/gs/ps2_gs_memory.cpp
+index ec69e25..7d0b1a2 100644
+--- a/ps2xRuntime/src/lib/gs/ps2_gs_memory.cpp
++++ b/ps2xRuntime/src/lib/gs/ps2_gs_memory.cpp
+@@ -310,7 +310,7 @@ namespace GSMem
+                     {
+                         typename Traits::PackedT v;
+                         std::memcpy(&v, pageBytes + (bytes[i] % TexturePageCache::kPageSize), sizeof(v));
+-                        switch (psm)
++                        switch (static_cast<PixelStorageMode>(psm))
+                         {
+                         case C24:
+                         case Z24:
+@@ -505,6 +505,67 @@ namespace GSMem
+     {
+     }
+ 
++    namespace
++    {
++        template <PixelStorageMode psm, const auto& table, typename LoadFn>
++        __attribute__((flatten)) void uploadRectRows(
++            u8* vram, u32 bp, u32 bw, u32 dsax, u32 dsay, u32 rrw,
++            u32& column, u32& row, u32 numPixels, LoadFn&& loadPixel)
++        {
++            u32 idx = 0u;
++            while (idx < numPixels)
++            {
++                const u32 remRow = rrw - column;
++                const u32 run = (numPixels - idx < remRow) ? (numPixels - idx) : remRow;
++                const u32 y = dsay + row;
++                const u32 xBase = dsax + column;
++                for (u32 i = 0u; i < run; ++i)
++                {
++                    PixelStorageTraits<psm>::Write(table, vram, bp, bw, xBase + i, y, loadPixel(idx + i));
++                }
++                idx += run;
++                column += run;
++                if (column >= rrw)
++                {
++                    column = 0u;
++                    ++row;
++                }
++            }
++        }
++    }
++
++    bool UploadLinearRect(u8* data, u32 bp, u32 bw, u32 psm, u32 dsax, u32 dsay, u32 rrw,
++                          u32& column, u32& row, const u8* src, u32 numPixels)
++    {
++        if (!data || !src || rrw == 0u || numPixels == 0u)
++            return true;
++        switch (static_cast<PixelStorageMode>(psm))
++        {
++        case C32:
++            uploadRectRows<C32, PageTableC32>(data, bp, bw, dsax, dsay, rrw, column, row, numPixels,
++                [src](u32 i) -> u32 { u32 v; std::memcpy(&v, src + i * 4u, 4u); return v; });
++            return true;
++        case C16:
++            uploadRectRows<C16, PageTableC16>(data, bp, bw, dsax, dsay, rrw, column, row, numPixels,
++                [src](u32 i) -> u32 { u16 v; std::memcpy(&v, src + i * 2u, 2u); return v; });
++            return true;
++        case C16S:
++            uploadRectRows<C16S, PageTableC16S>(data, bp, bw, dsax, dsay, rrw, column, row, numPixels,
++                [src](u32 i) -> u32 { u16 v; std::memcpy(&v, src + i * 2u, 2u); return v; });
++            return true;
++        case P8:
++            uploadRectRows<P8, PageTableP8>(data, bp, bw, dsax, dsay, rrw, column, row, numPixels,
++                [src](u32 i) -> u32 { return src[i]; });
++            return true;
++        case P4:
++            uploadRectRows<P4, PageTableP4>(data, bp, bw, dsax, dsay, rrw, column, row, numPixels,
++                [src](u32 i) -> u32 { return (i & 1u) ? ((src[i >> 1] >> 4u) & 0x0Fu) : (src[i >> 1] & 0x0Fu); });
++            return true;
++        default:
++            return false;
++        }
++    }
++
+     u32 ReadCT32(u8* data, u32 bp, u32 bw, u32 x, u32 y)
+     {
+         return PixelStorageTraits<C32>::Read(PageTableC32, data, bp, bw, x, y);
 diff --git a/ps2xRuntime/src/lib/ps2_audio_stream.cpp b/ps2xRuntime/src/lib/ps2_audio_stream.cpp
 index 70af41d..00a660a 100644
 --- a/ps2xRuntime/src/lib/ps2_audio_stream.cpp
@@ -3922,7 +4174,7 @@ index 8590f14..783c3a6 100644
  
      data[2] = static_cast<uint8_t>(btns & 0xFF);
 diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
-index e60e0ba..682aa67 100644
+index e60e0ba..97d5302 100644
 --- a/ps2xRuntime/src/lib/ps2_runtime.cpp
 +++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
 @@ -6,6 +6,7 @@
@@ -3933,15 +4185,16 @@ index e60e0ba..682aa67 100644
  #include "runtime/ee_scheduler.h"
  #include "ThreadNaming.h"
  #include "Kernel/Stubs/Audio.h"
-@@ -15,6 +16,7 @@
+@@ -15,6 +16,8 @@
  #include "ps2_iop_host.h"
  #include "ps2_audio_stream.h"
  #include "ps2x/iop/iop_subsystem.h"
 +#include "rlgl.h"
++#include "pmw2_perf_tap.h"
  
  #include <iostream>
  #include <stdexcept>
-@@ -50,9 +52,113 @@ static constexpr uint32_t DEFAULT_FB_ADDR = (PS2_RAM_SIZE - DEFAULT_FB_SIZE - 0x
+@@ -50,9 +53,113 @@ static constexpr uint32_t DEFAULT_FB_ADDR = (PS2_RAM_SIZE - DEFAULT_FB_SIZE - 0x
  static constexpr int HOST_WINDOW_WIDTH = 960;
  static constexpr int HOST_WINDOW_HEIGHT = 544;
  #else
@@ -4057,7 +4310,7 @@ index e60e0ba..682aa67 100644
  struct ElfHeader
  {
      uint32_t magic;
-@@ -218,12 +324,7 @@ namespace
+@@ -218,12 +325,7 @@ namespace
  
      void copyVu0ContextToState(const R5900Context *ctx, VU1State &state)
      {
@@ -4071,7 +4324,7 @@ index e60e0ba..682aa67 100644
          for (uint32_t i = 0; i < 16u; ++i)
          {
              state.vi[i] = static_cast<int16_t>(ctx->vi[i]);
-@@ -233,16 +334,23 @@ namespace
+@@ -233,16 +335,23 @@ namespace
          state.q = ctx->vu0_q;
          state.p = ctx->vu0_p;
          state.i = ctx->vu0_i;
@@ -4098,7 +4351,7 @@ index e60e0ba..682aa67 100644
  
          state.vf[0][0] = 0.0f;
          state.vf[0][1] = 0.0f;
-@@ -253,10 +361,7 @@ namespace
+@@ -253,10 +362,7 @@ namespace
  
      void copyVu0StateToContext(const VU1State &state, R5900Context *ctx)
      {
@@ -4110,7 +4363,7 @@ index e60e0ba..682aa67 100644
          for (uint32_t i = 0; i < 16u; ++i)
          {
              ctx->vi[i] = static_cast<uint16_t>(state.vi[i]);
-@@ -505,13 +610,15 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+@@ -505,13 +611,15 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
      }
  
      PS2_IF_AGRESSIVE_LOGS({
@@ -4132,7 +4385,7 @@ index e60e0ba..682aa67 100644
          {
              std::cout << "[frame:upload] idx=" << s_uploadDebugCount
                        << " tick=" << currentTick
-@@ -749,6 +856,13 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -749,6 +857,13 @@ bool PS2Runtime::syncCoreSubsystems()
      }
  
      m_gs.init(gsVram, static_cast<uint32_t>(PS2_GS_VRAM_SIZE), &m_memory.gs());
@@ -4146,7 +4399,7 @@ index e60e0ba..682aa67 100644
      m_gifArbiter.setProcessPacketFn([this](const uint8_t *data, uint32_t size)
                                      { m_gs.processGIFPacket(data, size); });
      m_memory.setGifArbiter(&m_gifArbiter);
-@@ -815,12 +929,46 @@ bool PS2Runtime::initialize(const char *title)
+@@ -815,12 +930,46 @@ bool PS2Runtime::initialize(const char *title)
  #if defined(PLATFORM_VITA)
          InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title); // raylib vita does not support audio
  #else
@@ -4197,7 +4450,7 @@ index e60e0ba..682aa67 100644
          if (m_debugUiInitCallback)
          {
              m_debugUiInitCallback(*this, m_debugUiUserData);
-@@ -1148,6 +1296,36 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
+@@ -1148,6 +1297,36 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
          paths.cdRoot = paths.elfDirectory;
          paths.mcRoot = paths.elfDirectory / "mc0";
      }
@@ -4234,7 +4487,7 @@ index e60e0ba..682aa67 100644
  
      setIoPaths(paths);
  }
-@@ -1526,7 +1704,6 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
+@@ -1526,7 +1705,6 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
          return;
      }
  
@@ -4242,7 +4495,7 @@ index e60e0ba..682aa67 100644
      copyVu0ContextToState(ctx, m_vu0.state());
      m_vu0.execute(vu0Code, PS2_VU0_CODE_SIZE,
                    vu0Data, PS2_VU0_DATA_SIZE,
-@@ -2467,13 +2644,25 @@ void PS2Runtime::run()
+@@ -2467,13 +2645,25 @@ void PS2Runtime::run()
      Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, BLANK);
      Texture2D frameTex = LoadTextureFromImage(blank);
      UnloadImage(blank);
@@ -4270,7 +4523,7 @@ index e60e0ba..682aa67 100644
          if (!asyncSetting || asyncSetting[0] != '0')
          {
              auto backend = std::make_unique<GSCpuBackend>();
-@@ -2522,14 +2711,32 @@ void PS2Runtime::run()
+@@ -2522,14 +2712,32 @@ void PS2Runtime::run()
                  const uint32_t dbgGp = m_debugGp.load(std::memory_order_relaxed);
                  const auto eeSnapshot = m_eeScheduler->snapshot();
  
@@ -4303,7 +4556,7 @@ index e60e0ba..682aa67 100644
                                                 << " activeThreads=" << eeSnapshot.threads.size()
                                                 << " dma=" << curDma
                                                 << " gif=" << curGif
-@@ -2541,7 +2748,87 @@ void PS2Runtime::run()
+@@ -2541,7 +2749,91 @@ void PS2Runtime::run()
          });
          uint32_t presentWidth = FB_WIDTH;
          uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
@@ -4315,6 +4568,10 @@ index e60e0ba..682aa67 100644
 +        if (glBackendPtr != nullptr)
 +        {
 +            const uint64_t currentTick = m_eeScheduler->currentVSyncTick();
++            if (pmw2_perf_tap::tap().isActive())
++            {
++                pmw2_perf_tap::tap().recordHostPresent(currentTick, spu2AudioUnderruns(), spu2AudioLatencyDroppedFrames());
++            }
 +            static const bool s_gpuPerfLog = std::getenv("PS2X_PERF_LOG") != nullptr;
 +            if (s_gpuPerfLog)
 +            {
@@ -4392,7 +4649,7 @@ index e60e0ba..682aa67 100644
  
          BeginDrawing();
          ClearBackground(BLACK);
-@@ -2549,20 +2836,101 @@ void PS2Runtime::run()
+@@ -2549,20 +2841,101 @@ void PS2Runtime::run()
          const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
          const float screenWidth = static_cast<float>(GetScreenWidth());
          const float screenHeight = static_cast<float>(GetScreenHeight());
@@ -4619,14 +4876,15 @@ index f872edd..421fe95 100644
                  for (uint32_t writeIndex = 0; writeIndex < writeVectorCount; ++writeIndex)
                  {
 diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
-index f19e281..b2e78a7 100644
+index f19e281..5b7d393 100644
 --- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
 +++ b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
-@@ -3,9 +3,12 @@
+@@ -3,9 +3,13 @@
  #include "runtime/gs/gs_frontend.h"
  #include "runtime/ps2_memory.h"
  #include "ps2_vu1_detail.h"
 +#include "ps2_vu1_jit.h"
++#include "pmw2_perf_tap.h"
  
  #include <algorithm>
 +#include <bit>
@@ -4635,7 +4893,7 @@ index f19e281..b2e78a7 100644
  #include <cmath>
  #include <cstdio>
  #include <cstdlib>
-@@ -13,6 +16,13 @@
+@@ -13,6 +17,13 @@
  #include <filesystem>
  #include <limits>
  #include <ps2_log.h>
@@ -4649,7 +4907,7 @@ index f19e281..b2e78a7 100644
  
  namespace
  {
-@@ -20,8 +30,246 @@ namespace
+@@ -20,8 +31,246 @@ namespace
      {
          return static_cast<uint8_t>(1u << (3u - component));
      }
@@ -4896,7 +5154,7 @@ index f19e281..b2e78a7 100644
  void VU1Interpreter::addVfRead(InstructionUsage &usage, uint8_t reg, uint8_t lanes)
  {
      if (lanes == 0u)
-@@ -66,21 +314,19 @@ VU1Interpreter::VU1Interpreter(Unit unit)
+@@ -66,21 +315,19 @@ VU1Interpreter::VU1Interpreter(Unit unit)
  
  void VU1Interpreter::resetScheduler()
  {
@@ -4931,7 +5189,7 @@ index f19e281..b2e78a7 100644
      m_efuResourceReady = 0;
      m_workingClip = m_state.clip;
      m_viBranchBackupValue = 0;
-@@ -98,31 +344,19 @@ void VU1Interpreter::reset()
+@@ -98,31 +345,19 @@ void VU1Interpreter::reset()
      m_state.q = 1.0f;
      m_state.r = 0x3F800000u;
      m_cycle = 0;
@@ -4973,7 +5231,7 @@ index f19e281..b2e78a7 100644
  float VU1Interpreter::normalizeResult(float value, uint32_t &laneFlags) const
  {
      uint32_t bits = 0;
-@@ -203,6 +437,18 @@ void VU1Interpreter::normalizeFmacResult(float *result, uint8_t dest,
+@@ -203,6 +438,18 @@ void VU1Interpreter::normalizeFmacResult(float *result, uint8_t dest,
          if ((dest & laneForComponent(component)) == 0u)
              continue;
  
@@ -4992,7 +5250,7 @@ index f19e281..b2e78a7 100644
          long double exactResult = 0.0L;
          if (calculateFmacExactResult(component, exactResult))
          {
-@@ -478,8 +724,16 @@ uint32_t VU1Interpreter::calculateFmacProductSticky(uint8_t dest) const
+@@ -478,8 +725,16 @@ uint32_t VU1Interpreter::calculateFmacProductSticky(uint8_t dest) const
          }
  
          float product = left * right;
@@ -5011,7 +5269,7 @@ index f19e281..b2e78a7 100644
          // Product-sum instructions report Z/S/U/O from the add/subtract result
          // as current flags, while every product condition accumulates into the
          // corresponding sticky flag.
-@@ -514,34 +768,72 @@ void VU1Interpreter::updateFmacFlags(const uint8_t laneFlags[4], uint8_t dest,
+@@ -514,34 +769,72 @@ void VU1Interpreter::updateFmacFlags(const uint8_t laneFlags[4], uint8_t dest,
          status |= flags;
      }
  
@@ -5102,7 +5360,7 @@ index f19e281..b2e78a7 100644
      uint8_t laneFlags[4]{};
      normalizeFmacResult(result, dest, laneFlags);
      updateFmacFlags(laneFlags, dest, calculateFmacProductSticky(dest));
-@@ -550,83 +842,109 @@ void VU1Interpreter::applyFmacDest(float *dst, float *result, uint8_t dest)
+@@ -550,83 +843,109 @@ void VU1Interpreter::applyFmacDest(float *dst, float *result, uint8_t dest)
  
  void VU1Interpreter::applyFmacDestAcc(float *result, uint8_t dest)
  {
@@ -5117,13 +5375,13 @@ index f19e281..b2e78a7 100644
  {
 -    for (FlagPipelineEntry &entry : m_flagPipeline)
 +    if (g_vuFastModeActive)
-+    {
+     {
+-        if (entry.valid && entry.issueCycle == m_cycle)
 +        m_state.status = (m_state.status & 0x03Fu) | (static_cast<uint32_t>(immediate) & 0xFC0u);
 +        return;
 +    }
 +    for (uint32_t m = m_flagMask; m != 0u; m &= m - 1u)
-     {
--        if (entry.valid && entry.issueCycle == m_cycle)
++    {
 +        FlagPipelineEntry &entry = m_flagPipeline[std::countr_zero(m)];
 +        if (entry.issueCycle == m_cycle)
              entry.writesStatus = false;
@@ -5176,15 +5434,15 @@ index f19e281..b2e78a7 100644
 -        }
 +        m_state.clip = m_workingClip;
 +        return;
-+    }
+     }
+-    reportReservedInstruction(true, 0xFFFFFFFDu);
 +
 +    const uint32_t freeMask = static_cast<uint32_t>(~m_flagMask) & ((1u << kMaxFlagEntries) - 1u);
 +    if (freeMask == 0u)
 +    {
 +        reportReservedInstruction(true, 0xFFFFFFFDu);
 +        return;
-     }
--    reportReservedInstruction(true, 0xFFFFFFFDu);
++    }
 +    const uint32_t slot = static_cast<uint32_t>(std::countr_zero(freeMask));
 +    m_flagMask |= static_cast<uint8_t>(1u << slot);
 +    FlagPipelineEntry &entry = m_flagPipeline[slot];
@@ -5256,7 +5514,7 @@ index f19e281..b2e78a7 100644
      m_fdiv.valid = true;
      m_fdiv.readyCycle = m_cycle + latency;
      m_fdiv.value = value;
-@@ -637,36 +955,64 @@ void VU1Interpreter::queueP(float value, uint32_t latency)
+@@ -637,36 +956,64 @@ void VU1Interpreter::queueP(float value, uint32_t latency)
  {
      uint32_t ignoredFlags = 0u;
      value = normalizeResult(value, ignoredFlags);
@@ -5274,14 +5532,14 @@ index f19e281..b2e78a7 100644
 -        }
 +        m_state.p = value;
 +        return;
-     }
--    reportReservedInstruction(false, 0xFFFFFFF9u);
++    }
 +    const uint32_t freeMask = static_cast<uint32_t>(~m_efuMask) & 0x3u;
 +    if (freeMask == 0u)
 +    {
 +        reportReservedInstruction(false, 0xFFFFFFF9u);
 +        return;
-+    }
+     }
+-    reportReservedInstruction(false, 0xFFFFFFF9u);
 +    const uint32_t slot = static_cast<uint32_t>(std::countr_zero(freeMask));
 +    m_efuMask |= static_cast<uint8_t>(1u << slot);
 +    ScalarPipelineEntry &entry = m_efu[slot];
@@ -5341,7 +5599,7 @@ index f19e281..b2e78a7 100644
  }
  
  void VU1Interpreter::queueVfWrite(uint8_t reg, uint8_t laneMask,
-@@ -674,79 +1020,79 @@ void VU1Interpreter::queueVfWrite(uint8_t reg, uint8_t laneMask,
+@@ -674,79 +1021,79 @@ void VU1Interpreter::queueVfWrite(uint8_t reg, uint8_t laneMask,
  {
      if (reg == 0u || laneMask == 0u)
          return;
@@ -5472,7 +5730,7 @@ index f19e281..b2e78a7 100644
              continue;
  
          if (entry.writesMac)
-@@ -762,7 +1108,8 @@ void VU1Interpreter::commitReadyPipelines()
+@@ -762,7 +1109,8 @@ void VU1Interpreter::commitReadyPipelines()
          }
          if (entry.writesClip)
              m_state.clip = entry.clip;
@@ -5482,7 +5740,7 @@ index f19e281..b2e78a7 100644
      }
  
      if (m_fdiv.valid && m_fdiv.readyCycle <= m_cycle)
-@@ -770,73 +1117,92 @@ void VU1Interpreter::commitReadyPipelines()
+@@ -770,73 +1118,92 @@ void VU1Interpreter::commitReadyPipelines()
          m_state.q = m_fdiv.value;
          const uint32_t currentDi = m_fdiv.statusDi & 0x30u;
          m_state.status = (m_state.status & 0xFCFu) | currentDi | (currentDi << 6);
@@ -5613,7 +5871,7 @@ index f19e281..b2e78a7 100644
      }
  }
  
-@@ -857,11 +1223,12 @@ void VU1Interpreter::progressXgkick()
+@@ -857,11 +1224,12 @@ void VU1Interpreter::progressXgkick()
          }
  
          const uint32_t qwordOffset = m_xgkick.copiedBytes;
@@ -5631,7 +5889,7 @@ index f19e281..b2e78a7 100644
          m_xgkick.copiedBytes += 16u;
  
          if (m_xgkick.currentTagEnd == 0u)
-@@ -932,9 +1299,82 @@ void VU1Interpreter::startXgkick(uint32_t qwordAddress)
+@@ -932,9 +1300,82 @@ void VU1Interpreter::startXgkick(uint32_t qwordAddress)
          return;
  
      const uint32_t sourceAddress = (qwordAddress * 16u) % m_activeVuDataSize;
@@ -5715,7 +5973,7 @@ index f19e281..b2e78a7 100644
      m_xgkick.cycleCredit = 1u; // XGKICK's issue cycle counts toward PATH1.
      m_xgkick.issueCycle = m_cycle;
  }
-@@ -957,27 +1397,8 @@ void VU1Interpreter::advanceTo(uint64_t targetCycle)
+@@ -957,27 +1398,8 @@ void VU1Interpreter::advanceTo(uint64_t targetCycle)
  
  bool VU1Interpreter::pipelinesPending() const
  {
@@ -5745,7 +6003,7 @@ index f19e281..b2e78a7 100644
  }
  
  void VU1Interpreter::flushPipelines()
-@@ -989,31 +1410,29 @@ void VU1Interpreter::flushPipelines()
+@@ -989,31 +1411,29 @@ void VU1Interpreter::flushPipelines()
  uint64_t VU1Interpreter::calculatePairReadyCycle(const DecodedInstructionPair &decoded) const
  {
      uint64_t ready = m_cycle;
@@ -5794,7 +6052,7 @@ index f19e281..b2e78a7 100644
          }
      }
  
-@@ -1023,11 +1442,10 @@ uint64_t VU1Interpreter::calculatePairReadyCycle(const DecodedInstructionPair &d
+@@ -1023,11 +1443,10 @@ uint64_t VU1Interpreter::calculatePairReadyCycle(const DecodedInstructionPair &d
          ready = std::max(ready, m_efuResourceReady);
      if (decoded.lowerUsage.waitQ && m_fdiv.valid)
          ready = std::max(ready, m_fdiv.readyCycle);
@@ -5809,7 +6067,7 @@ index f19e281..b2e78a7 100644
      }
      if (decoded.lowerUsage.pipeline == PipelineXgkick && m_xgkick.active)
          ready = std::max(ready, m_cycle + 1u);
-@@ -1043,11 +1461,13 @@ void VU1Interpreter::markPairWrites(const DecodedInstructionPair &decoded)
+@@ -1043,11 +1462,13 @@ void VU1Interpreter::markPairWrites(const DecodedInstructionPair &decoded)
          const uint32_t latency = decoded.lowerUsage.vfLatency != 0u
                                       ? decoded.lowerUsage.vfLatency
                                       : decoded.lowerUsage.latency;
@@ -5828,7 +6086,7 @@ index f19e281..b2e78a7 100644
      }
  
      const VfAccess upperWrite = decoded.upperUsage.vfWrite;
-@@ -1056,22 +1476,35 @@ void VU1Interpreter::markPairWrites(const DecodedInstructionPair &decoded)
+@@ -1056,22 +1477,35 @@ void VU1Interpreter::markPairWrites(const DecodedInstructionPair &decoded)
          const uint32_t latency = decoded.upperUsage.vfLatency != 0u
                                       ? decoded.upperUsage.vfLatency
                                       : decoded.upperUsage.latency;
@@ -5875,7 +6133,7 @@ index f19e281..b2e78a7 100644
      }
  }
  
-@@ -1507,11 +1940,12 @@ VU1Interpreter::InstructionUsage VU1Interpreter::decodeLowerUsage(uint32_t lower
+@@ -1507,11 +1941,12 @@ VU1Interpreter::InstructionUsage VU1Interpreter::decodeLowerUsage(uint32_t lower
      return usage;
  }
  
@@ -5891,7 +6149,7 @@ index f19e281..b2e78a7 100644
      decoded.iBit = (decoded.upper & 0x80000000u) != 0u;
      decoded.eBit = (decoded.upper & 0x40000000u) != 0u;
      decoded.mBit = (decoded.upper & 0x20000000u) != 0u;
-@@ -1521,6 +1955,30 @@ VU1Interpreter::DecodedInstructionPair VU1Interpreter::decodeInstructionPair(con
+@@ -1521,6 +1956,30 @@ VU1Interpreter::DecodedInstructionPair VU1Interpreter::decodeInstructionPair(con
      if (!decoded.iBit)
          decoded.lowerUsage = decodeLowerUsage(decoded.lower);
  
@@ -5922,7 +6180,7 @@ index f19e281..b2e78a7 100644
      const uint8_t upperWriteReg = decoded.upperUsage.vfWrite.reg;
      if (upperWriteReg != 0u && (vfReadLanes(decoded.lowerUsage, upperWriteReg) != 0u || decoded.lowerUsage.vfWrite.reg == upperWriteReg))
      {
-@@ -1531,45 +1989,27 @@ VU1Interpreter::DecodedInstructionPair VU1Interpreter::decodeInstructionPair(con
+@@ -1531,45 +1990,27 @@ VU1Interpreter::DecodedInstructionPair VU1Interpreter::decodeInstructionPair(con
      return decoded;
  }
  
@@ -5987,7 +6245,7 @@ index f19e281..b2e78a7 100644
  }
  
  void VU1Interpreter::reportReservedInstruction(bool upper, uint32_t instruction)
-@@ -1624,22 +2064,763 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+@@ -1624,22 +2065,763 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                           uint8_t *vuData, uint32_t dataSize,
                           GS &gs, PS2Memory *memory, uint32_t maxCycles)
  {
@@ -6755,7 +7013,7 @@ index f19e281..b2e78a7 100644
          if (decoded.upperUsage.reserved || decoded.lowerUsage.reserved)
          {
              reportReservedInstruction(decoded.upperUsage.reserved, decoded.upperUsage.reserved ? decoded.upper : decoded.lower);
-@@ -1659,18 +2840,11 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+@@ -1659,18 +2841,11 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
          }
          if (m_cycle >= budgetEnd)
              break;
@@ -6778,7 +7036,7 @@ index f19e281..b2e78a7 100644
  
          const VfAccess upperWrite = decoded.upperUsage.vfWrite;
          const VfAccess lowerWrite = decoded.lowerUsage.vfWrite;
-@@ -1819,20 +2993,112 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+@@ -1819,20 +2994,141 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
              m_pendingHaltT = tHalt;
          }
  
@@ -6835,6 +7093,35 @@ index f19e281..b2e78a7 100644
 +            ++timing.phaseSamples;
 +            for (size_t i = 0; i < phases.size(); ++i)
 +                timing.phases[i] += phases[i];
++        }
++        if (pmw2_perf_tap::tap().isActive())
++        {
++            const int uIdx = (m_unit == Unit::VU1) ? 1 : 0;
++            static thread_local Clock::time_point s_tapLast[2] = {Clock::now(), Clock::now()};
++            static thread_local Clock::duration s_tapBusy[2] = {};
++            static thread_local Clock::duration s_tapXgk = {};
++            static thread_local uint64_t s_tapJit[2] = {};
++            static thread_local uint64_t s_tapInterp[2] = {};
++            if (ended - s_tapLast[uIdx] >= std::chrono::milliseconds(250))
++            {
++                const auto ms = [](Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
++                const Clock::duration busyDelta = (timing.busy >= s_tapBusy[uIdx]) ? (timing.busy - s_tapBusy[uIdx]) : timing.busy;
++                double xgkMs = 0.0;
++                if (uIdx == 1)
++                {
++                    extern thread_local std::chrono::steady_clock::duration g_vu1XgkickAccum;
++                    const Clock::duration xgkDelta = (g_vu1XgkickAccum >= s_tapXgk) ? (g_vu1XgkickAccum - s_tapXgk) : g_vu1XgkickAccum;
++                    xgkMs = ms(xgkDelta);
++                    s_tapXgk = g_vu1XgkickAccum;
++                }
++                const uint64_t jitDelta = (g_vuJitCycles[uIdx] >= s_tapJit[uIdx]) ? (g_vuJitCycles[uIdx] - s_tapJit[uIdx]) : g_vuJitCycles[uIdx];
++                const uint64_t interpDelta = (g_vuInterpCycles[uIdx] >= s_tapInterp[uIdx]) ? (g_vuInterpCycles[uIdx] - s_tapInterp[uIdx]) : g_vuInterpCycles[uIdx];
++                pmw2_perf_tap::tap().recordVuSlice(uIdx, ms(busyDelta), xgkMs, jitDelta, interpDelta);
++                s_tapLast[uIdx] = ended;
++                s_tapBusy[uIdx] = timing.busy;
++                s_tapJit[uIdx] = g_vuJitCycles[uIdx];
++                s_tapInterp[uIdx] = g_vuInterpCycles[uIdx];
++            }
 +        }
 +        if (ended - timing.since >= std::chrono::seconds(5))
 +        {

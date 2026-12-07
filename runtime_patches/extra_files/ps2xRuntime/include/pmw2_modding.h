@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -7,10 +8,12 @@
 #include <fstream>
 #include <iostream>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include "pmw2_perf_tap.h"
 
 namespace pmw2_modding
 {
@@ -23,6 +26,23 @@ namespace pmw2_modding
         std::string customLevelArchive; // non-empty = override slot 50 archive name
         bool startLevelTriggered = false;
         bool initialized = false;
+
+        // Opt-in automated multi-level performance & completion sweep (PMW2_SWEEP_LEVELS)
+        bool sweepActive = false;
+        bool sweepFinalCredits = false;
+        std::vector<int> sweepQueue;
+        size_t sweepIndex = 0;
+        int sweepCpFrames = 110;
+        int sweepBossFrames = 260;
+        bool sweepLevelStarted = false;
+        int sweepLevelFrames = 0;
+        int sweepActiveLevelId = -1;
+        std::vector<int> sweepCpTargets;
+        size_t sweepCpPos = 0;
+        int sweepNextCpFrame = 0;
+        int sweepEndFrame = 0;
+        int sweepCreditsFrames = 0;
+        std::chrono::steady_clock::time_point sweepLoadStart = std::chrono::steady_clock::now();
     };
 
     inline ModConfig &config()
@@ -114,7 +134,40 @@ namespace pmw2_modding
                 }
             }
 
-            if (cfg.skipIntroMovies || cfg.startLevelId >= 1 || cfg.dumpAssetList)
+            if (const char *envSweep = std::getenv("PMW2_SWEEP_LEVELS"))
+            {
+                if (envSweep[0] != '\0')
+                {
+                    std::stringstream ss(envSweep);
+                    std::string tok;
+                    while (std::getline(ss, tok, ','))
+                    {
+                        trim(tok);
+                        if (tok.empty()) continue;
+                        int id = std::atoi(tok.c_str());
+                        if (id >= 1 && id <= 54)
+                            cfg.sweepQueue.push_back(id);
+                    }
+                    if (!cfg.sweepQueue.empty())
+                    {
+                        cfg.sweepActive = true;
+                        cfg.skipIntroMovies = true;
+                        cfg.startLevelId = cfg.sweepQueue[0];
+                        cfg.customLevelArchive.clear();
+                        cfg.sweepLoadStart = std::chrono::steady_clock::now();
+                        if (const char *cpf = std::getenv("PMW2_SWEEP_CP_FRAMES"))
+                            cfg.sweepCpFrames = std::max(30, std::atoi(cpf));
+                        if (const char *bf = std::getenv("PMW2_SWEEP_BOSS_FRAMES"))
+                            cfg.sweepBossFrames = std::max(60, std::atoi(bf));
+                        if (const char *fc = std::getenv("PMW2_SWEEP_FINAL_CREDITS"))
+                            cfg.sweepFinalCredits = (std::atoi(fc) != 0);
+                        else
+                            cfg.sweepFinalCredits = (cfg.sweepQueue.back() == 49);
+                    }
+                }
+            }
+
+            if (cfg.skipIntroMovies || cfg.startLevelId >= 1 || cfg.dumpAssetList || cfg.sweepActive)
             {
                 std::cout << "[PMW2][MOD] Config: enable_mods=" << (cfg.enableMods ? 1 : 0)
                           << " skip_movies=" << (cfg.skipIntroMovies ? 1 : 0)

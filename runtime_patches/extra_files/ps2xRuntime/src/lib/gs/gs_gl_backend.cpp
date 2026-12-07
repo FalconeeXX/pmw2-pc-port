@@ -1,5 +1,6 @@
 #include "runtime/gs/gs_gl_backend.h"
 #include "runtime/gs/ps2_gs_memory.h"
+#include "pmw2_perf_tap.h"
 
 #include <algorithm>
 #include <chrono>
@@ -1334,12 +1335,12 @@ uint32_t GSGlBackend::getOrUploadTexture(const GSDrawState &state)
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
     entry.vramGen = curPageGen;
 
-    // Simple LRU eviction if texture cache grows huge
-    if (m_texCache.size() > 2048u)
+    // Simple LRU eviction to keep GPU texture memory bounded across long multi-level sessions
+    if (m_texCache.size() > 512u)
     {
         for (auto it = m_texCache.begin(); it != m_texCache.end();)
         {
-            if (m_frameCounter - it->second.lastUsedFrame > 360u && it->second.glTex != entry.glTex)
+            if (m_frameCounter - it->second.lastUsedFrame > 240u && it->second.glTex != entry.glTex)
             {
                 if (it->second.glTex) glDeleteTextures(1, &it->second.glTex);
                 it = m_texCache.erase(it);
@@ -1914,6 +1915,11 @@ bool GSGlBackend::ExecuteAndGetPresentTexture(const GSPresentationRequest &reque
         const auto glT0 = s_glPerf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const size_t cmdCount = cmds.size();
         const size_t vertCount = m_execVerts.size();
+        const uint64_t drawCntBefore = s_glPerf ? g_glPerfBreak.drawCnt : 0u;
+        const double upBefore = s_glPerf ? g_glPerfBreak.uploadMs : 0.0;
+        const double fbBefore = s_glPerf ? g_glPerfBreak.feedbackMs : 0.0;
+        const double decBefore = s_glPerf ? g_glPerfBreak.texDecodeMs : 0.0;
+        const double drawBefore = s_glPerf ? g_glPerfBreak.drawMs : 0.0;
         executeCommandList(cmds);
         if (s_glPerf)
         {
@@ -1924,6 +1930,17 @@ bool GSGlBackend::ExecuteAndGetPresentTexture(const GSPresentationRequest &reque
             static uint64_t s_glCmds = 0;
             static uint64_t s_glVerts = 0;
             const double frameMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - glT0).count();
+            if (pmw2_perf_tap::tap().isActive())
+            {
+                pmw2_perf_tap::tap().recordGlFrame(
+                    frameMs, cmdCount, vertCount,
+                    g_glPerfBreak.drawCnt - drawCntBefore,
+                    g_glPerfBreak.uploadMs - upBefore,
+                    g_glPerfBreak.feedbackMs - fbBefore,
+                    g_glPerfBreak.texDecodeMs - decBefore,
+                    g_glPerfBreak.drawMs - drawBefore,
+                    m_texCache.size());
+            }
             s_glBusyMs += frameMs;
             if (frameMs > s_glMaxMs) s_glMaxMs = frameMs;
             ++s_glFrames;
