@@ -227,6 +227,54 @@
       "points": 50,
       "bonus": true,
       "event": "master_100pct"
+    },
+    {
+      "id": 29,
+      "title": "Forest Champion",
+      "description": "Clear every stage in the Forest world.",
+      "points": 10,
+      "type": "progression",
+      "event": "clear_world_forest"
+    },
+    {
+      "id": 30,
+      "title": "Tree Tops Champion",
+      "description": "Clear every stage in the Tree Tops world.",
+      "points": 10,
+      "type": "progression",
+      "event": "clear_world_trees"
+    },
+    {
+      "id": 31,
+      "title": "Snow Mountain Champion",
+      "description": "Clear every stage in the Snow Mountain world.",
+      "points": 10,
+      "type": "progression",
+      "event": "clear_world_snow"
+    },
+    {
+      "id": 32,
+      "title": "Volcano Champion",
+      "description": "Clear every stage in the Volcano world.",
+      "points": 10,
+      "type": "progression",
+      "event": "clear_world_lava"
+    },
+    {
+      "id": 33,
+      "title": "Ocean Champion",
+      "description": "Clear every stage in the Ocean world.",
+      "points": 15,
+      "type": "progression",
+      "event": "clear_world_ocean"
+    },
+    {
+      "id": 34,
+      "title": "Ghost Island Champion",
+      "description": "Clear every stage on Ghost Island.",
+      "points": 15,
+      "type": "progression",
+      "event": "clear_world_ghost"
     }
   ]
 }
