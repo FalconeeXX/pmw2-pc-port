@@ -104,7 +104,7 @@ Copy-Item (Join-Path $root "MODDING_GUIDE.md") $relDir
 Copy-Item (Join-Path $repoDir "LICENSE") $relDir
 "Place loose modded files in ./mods/unpacked/ or custom .RAR levels in ./mods/LEVELS/. See MODDING_GUIDE.md." | Set-Content (Join-Path $relDir "mods\README.txt") -Encoding UTF8
 
-Compress-Archive -Path $relDir -DestinationPath $zipPath -CompressionLevel Optimal -Force
+Compress-Archive -Path (Join-Path $relDir "*") -DestinationPath $zipPath -CompressionLevel Optimal -Force
 
 Write-Host "`n=== SYNC COMPLETE ($Version) ===" -ForegroundColor Green
 Write-Host "ps2EntryRunner.exe SHA256: $((Get-FileHash (Join-Path $runnerDir 'ps2EntryRunner.exe') -Algorithm SHA256).Hash)"
