@@ -89,7 +89,7 @@ index 4d4feff..524fa38 100644
      }
  }
 diff --git a/ps2xIOP/src/emulator/imports/iop_cdvd.cpp b/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
-index 8589e09..38b8f25 100644
+index 8589e09..3e6e8ff 100644
 --- a/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
 +++ b/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
 @@ -7,6 +7,8 @@
@@ -113,7 +113,21 @@ index 8589e09..38b8f25 100644
  
              switch (ordinal)
              {
-@@ -632,6 +639,11 @@ namespace ps2x::iop::detail
+@@ -507,7 +514,12 @@ namespace ps2x::iop::detail
+                 node.sectors = node.size / kSectorSize;
+             }
+ 
+-            uint32_t cursor = kFirstDirectoryLsn;
++            // Namco Homtek AUDIO.IRX (Pac-Man World 2 PAL SCES_508.88) reads 20 directory sectors
++            // starting directly at hardcoded LSN 261 (0x105) without reading PVD sector 16.
++            // Place virtual ISO directory records at LSN 261 when running from extracted game_data.
++            std::error_code pmw2Ec;
++            const bool isPmw2PalRoot = std::filesystem::is_regular_file(rootPath / "SCES_508.88", pmw2Ec) && !pmw2Ec;
++            uint32_t cursor = isPmw2PalRoot ? 261u : kFirstDirectoryLsn;
+             for (IsoNode &node : nodes)
+             {
+                 if (!node.directory)
+@@ -632,6 +644,11 @@ namespace ps2x::iop::detail
  
              const std::string guestPath = memory.readString(nameAddress, 1024u);
              IsoNode *node = findVirtualIsoNode(guestPath);
@@ -125,7 +139,7 @@ index 8589e09..38b8f25 100644
              if (!node)
                  return false;
  
-@@ -731,9 +743,13 @@ namespace ps2x::iop::detail
+@@ -731,9 +748,13 @@ namespace ps2x::iop::detail
  
              if (!read || !memory.writeRam(destination, bytes.data(), bytes.size()))
              {
@@ -205,18 +219,19 @@ index 509fd07..79e64b1 100644
  
      std::string CodeGenerator::translateVU_VRNEXT(const Instruction &inst)
 diff --git a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
-index 1d95b1f..f1d0c2f 100644
+index 1d95b1f..fae7dbe 100644
 --- a/ps2xRuntime/CMakeLists.txt
 +++ b/ps2xRuntime/CMakeLists.txt
-@@ -384,6 +384,7 @@ add_library(ps2_runtime STATIC
+@@ -384,6 +384,8 @@ add_library(ps2_runtime STATIC
      src/lib/gs/ps2_gs_memory.cpp
      src/lib/gs/gs_frontend.cpp
      src/lib/gs/gs_cpu_backend.cpp
 +    src/lib/gs/gs_gl_backend.cpp
++    src/lib/gs/pmw2_hd_textures.cpp
      src/lib/ps2_iop_host.cpp
      src/lib/ps2_memory.cpp
      src/lib/ps2_ipu.cpp
-@@ -391,6 +392,7 @@ add_library(ps2_runtime STATIC
+@@ -391,6 +393,7 @@ add_library(ps2_runtime STATIC
      src/lib/ps2_rom_device.cpp
      src/lib/ps2_vfs.cpp
      src/lib/ps2_runtime.cpp
@@ -224,7 +239,7 @@ index 1d95b1f..f1d0c2f 100644
      src/lib/ps2_vif1_interpreter.cpp
      src/lib/vu/ps2_vu1_core.cpp
      src/lib/vu/ps2_vu1_upper.cpp
-@@ -508,6 +510,16 @@ target_include_directories(ps2_runtime PUBLIC
+@@ -508,6 +511,16 @@ target_include_directories(ps2_runtime PUBLIC
      ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/Kernel
  )
  
@@ -241,7 +256,7 @@ index 1d95b1f..f1d0c2f 100644
  target_link_libraries(ps2_runtime PUBLIC ps2_host_backend ffmpeg ps2_iop)
  target_link_libraries(ps2EntryRunner
      PRIVATE
-@@ -577,6 +589,8 @@ endif()
+@@ -577,6 +590,8 @@ endif()
  # Work around WinAPI vs raylib symbol clash for CloseWindow on x64
  if(MSVC)
      target_link_options(ps2EntryRunner PRIVATE "/FORCE:MULTIPLE")
@@ -4201,7 +4216,7 @@ index 8590f14..783c3a6 100644
  
      data[2] = static_cast<uint8_t>(btns & 0xFF);
 diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
-index e60e0ba..2b6ed2d 100644
+index e60e0ba..3a24b9f 100644
 --- a/ps2xRuntime/src/lib/ps2_runtime.cpp
 +++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
 @@ -6,6 +6,7 @@
@@ -4212,18 +4227,19 @@ index e60e0ba..2b6ed2d 100644
  #include "runtime/ee_scheduler.h"
  #include "ThreadNaming.h"
  #include "Kernel/Stubs/Audio.h"
-@@ -15,6 +16,10 @@
+@@ -15,6 +16,11 @@
  #include "ps2_iop_host.h"
  #include "ps2_audio_stream.h"
  #include "ps2x/iop/iop_subsystem.h"
 +#include "rlgl.h"
 +#include "pmw2_perf_tap.h"
 +#include "pmw2_achievements.h"
++#include "pmw2_graphics_config.h"
 +#include "pmw2_modding.h"
  
  #include <iostream>
  #include <stdexcept>
-@@ -50,9 +55,113 @@ static constexpr uint32_t DEFAULT_FB_ADDR = (PS2_RAM_SIZE - DEFAULT_FB_SIZE - 0x
+@@ -50,9 +56,113 @@ static constexpr uint32_t DEFAULT_FB_ADDR = (PS2_RAM_SIZE - DEFAULT_FB_SIZE - 0x
  static constexpr int HOST_WINDOW_WIDTH = 960;
  static constexpr int HOST_WINDOW_HEIGHT = 544;
  #else
@@ -4339,7 +4355,7 @@ index e60e0ba..2b6ed2d 100644
  struct ElfHeader
  {
      uint32_t magic;
-@@ -218,12 +327,7 @@ namespace
+@@ -218,12 +328,7 @@ namespace
  
      void copyVu0ContextToState(const R5900Context *ctx, VU1State &state)
      {
@@ -4353,7 +4369,7 @@ index e60e0ba..2b6ed2d 100644
          for (uint32_t i = 0; i < 16u; ++i)
          {
              state.vi[i] = static_cast<int16_t>(ctx->vi[i]);
-@@ -233,16 +337,23 @@ namespace
+@@ -233,16 +338,23 @@ namespace
          state.q = ctx->vu0_q;
          state.p = ctx->vu0_p;
          state.i = ctx->vu0_i;
@@ -4380,7 +4396,7 @@ index e60e0ba..2b6ed2d 100644
  
          state.vf[0][0] = 0.0f;
          state.vf[0][1] = 0.0f;
-@@ -253,10 +364,7 @@ namespace
+@@ -253,10 +365,7 @@ namespace
  
      void copyVu0StateToContext(const VU1State &state, R5900Context *ctx)
      {
@@ -4392,7 +4408,7 @@ index e60e0ba..2b6ed2d 100644
          for (uint32_t i = 0; i < 16u; ++i)
          {
              ctx->vi[i] = static_cast<uint16_t>(state.vi[i]);
-@@ -505,13 +613,15 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+@@ -505,13 +614,15 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
      }
  
      PS2_IF_AGRESSIVE_LOGS({
@@ -4414,7 +4430,7 @@ index e60e0ba..2b6ed2d 100644
          {
              std::cout << "[frame:upload] idx=" << s_uploadDebugCount
                        << " tick=" << currentTick
-@@ -749,6 +859,13 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -749,6 +860,13 @@ bool PS2Runtime::syncCoreSubsystems()
      }
  
      m_gs.init(gsVram, static_cast<uint32_t>(PS2_GS_VRAM_SIZE), &m_memory.gs());
@@ -4428,7 +4444,7 @@ index e60e0ba..2b6ed2d 100644
      m_gifArbiter.setProcessPacketFn([this](const uint8_t *data, uint32_t size)
                                      { m_gs.processGIFPacket(data, size); });
      m_memory.setGifArbiter(&m_gifArbiter);
-@@ -807,6 +924,19 @@ bool PS2Runtime::initialize(const char *title)
+@@ -807,6 +925,19 @@ bool PS2Runtime::initialize(const char *title)
              return false;
          }
  
@@ -4448,7 +4464,7 @@ index e60e0ba..2b6ed2d 100644
          if (!syncCoreSubsystems())
          {
              std::cerr << "Failed to bind runtime core subsystems" << std::endl;
-@@ -815,12 +945,46 @@ bool PS2Runtime::initialize(const char *title)
+@@ -815,12 +946,46 @@ bool PS2Runtime::initialize(const char *title)
  #if defined(PLATFORM_VITA)
          InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title); // raylib vita does not support audio
  #else
@@ -4499,7 +4515,7 @@ index e60e0ba..2b6ed2d 100644
          if (m_debugUiInitCallback)
          {
              m_debugUiInitCallback(*this, m_debugUiUserData);
-@@ -1148,6 +1312,36 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
+@@ -1148,6 +1313,36 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
          paths.cdRoot = paths.elfDirectory;
          paths.mcRoot = paths.elfDirectory / "mc0";
      }
@@ -4536,7 +4552,7 @@ index e60e0ba..2b6ed2d 100644
  
      setIoPaths(paths);
  }
-@@ -1526,7 +1720,6 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
+@@ -1526,7 +1721,6 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
          return;
      }
  
@@ -4544,11 +4560,130 @@ index e60e0ba..2b6ed2d 100644
      copyVu0ContextToState(ctx, m_vu0.state());
      m_vu0.execute(vu0Code, PS2_VU0_CODE_SIZE,
                    vu0Data, PS2_VU0_DATA_SIZE,
-@@ -2467,13 +2660,25 @@ void PS2Runtime::run()
+@@ -2463,17 +2657,144 @@ void PS2Runtime::run()
+ 
+     RUNTIME_LOG("Starting execution at address 0x" << std::hex << m_cpuContext.pc << std::dec);
+ 
++    // Post-processing OpenGL 3.3 fragment shader (FXAA + subtle emissive Bloom + Vibrance)
++    static const char *kPmw2PostFxFrag = R"GLSL(
++#version 330
++in vec2 fragTexCoord;
++in vec4 fragColor;
++
++uniform sampler2D texture0;
++uniform vec4 colDiffuse;
++
++uniform vec2 uTexelSize;
++uniform int uEnableFxaa;
++uniform int uEnableBloom;
++uniform float uBloomIntensity;
++uniform float uVibrance;
++
++out vec4 finalColor;
++
++float luma(vec3 c)
++{
++    return dot(c, vec3(0.299, 0.587, 0.114));
++}
++
++vec3 sampleFxaa(vec2 uv)
++{
++    vec3 rgbM  = texture(texture0, uv).rgb;
++    vec3 rgbNW = texture(texture0, uv + vec2(-1.0, -1.0) * uTexelSize).rgb;
++    vec3 rgbNE = texture(texture0, uv + vec2( 1.0, -1.0) * uTexelSize).rgb;
++    vec3 rgbSW = texture(texture0, uv + vec2(-1.0,  1.0) * uTexelSize).rgb;
++    vec3 rgbSE = texture(texture0, uv + vec2( 1.0,  1.0) * uTexelSize).rgb;
++
++    float lumaM  = luma(rgbM);
++    float lumaNW = luma(rgbNW);
++    float lumaNE = luma(rgbNE);
++    float lumaSW = luma(rgbSW);
++    float lumaSE = luma(rgbSE);
++
++    float lumaMin = min(lumaM, min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));
++    float lumaMax = max(lumaM, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
++    float lumaRange = lumaMax - lumaMin;
++
++    if (lumaRange < max(0.0312, lumaMax * 0.125))
++        return rgbM;
++
++    vec2 dir;
++    dir.x = -((lumaNW + lumaNE) - (lumaSW + lumaSE));
++    dir.y =  ((lumaNW + lumaSW) - (lumaNE + lumaSE));
++
++    float dirReduce = max((lumaNW + lumaNE + lumaSW + lumaSE) * (0.25 * (1.0 / 8.0)), (1.0 / 128.0));
++    float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
++    dir = clamp(dir * rcpDirMin, vec2(-8.0), vec2(8.0)) * uTexelSize;
++
++    vec3 rgbA = 0.5 * (
++        texture(texture0, uv + dir * (1.0 / 3.0 - 0.5)).rgb +
++        texture(texture0, uv + dir * (2.0 / 3.0 - 0.5)).rgb);
++    vec3 rgbB = rgbA * 0.5 + 0.25 * (
++        texture(texture0, uv + dir * -0.5).rgb +
++        texture(texture0, uv + dir *  0.5).rgb);
++
++    float lumaB = luma(rgbB);
++    return (lumaB < lumaMin || lumaB > lumaMax) ? rgbA : rgbB;
++}
++
++vec3 sampleSubtleBloom(vec2 uv)
++{
++    // 8-tap dual-ring bloom extract for bright emissives (Pac-Dots, Golden Fruit, Power Pellets)
++    const vec2 offs[8] = vec2[8](
++        vec2( 1.5,  0.0), vec2(-1.5,  0.0), vec2( 0.0,  1.5), vec2( 0.0, -1.5),
++        vec2( 2.8,  2.8), vec2(-2.8,  2.8), vec2( 2.8, -2.8), vec2(-2.8, -2.8)
++    );
++    vec3 acc = vec3(0.0);
++    for (int i = 0; i < 8; ++i)
++    {
++        vec3 s = texture(texture0, uv + offs[i] * uTexelSize).rgb;
++        float b = max(max(s.r, s.g), s.b);
++        float w = smoothstep(0.76, 1.0, b);
++        acc += s * w;
++    }
++    return acc * (1.0 / 8.0);
++}
++
++void main()
++{
++    vec2 uv = fragTexCoord;
++    vec3 col = (uEnableFxaa != 0) ? sampleFxaa(uv) : texture(texture0, uv).rgb;
++
++    if (uEnableBloom != 0 && uBloomIntensity > 0.001)
++    {
++        col += sampleSubtleBloom(uv) * uBloomIntensity;
++    }
++
++    if (uVibrance > 0.001)
++    {
++        float maxC = max(col.r, max(col.g, col.b));
++        float minC = min(col.r, min(col.g, col.b));
++        float sat = maxC - minC;
++        float avg = luma(col);
++        float boost = uVibrance * (1.0 - sat);
++        col = mix(vec3(avg), col, 1.0 + boost);
++    }
++
++    finalColor = vec4(clamp(col, 0.0, 1.0), 1.0) * fragColor * colDiffuse;
++}
++)GLSL";
++
+     // A blank image to use as a framebuffer
      Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, BLANK);
      Texture2D frameTex = LoadTextureFromImage(blank);
      UnloadImage(blank);
 +    SetTextureFilter(frameTex, pmw2Config().bilinearFilter ? TEXTURE_FILTER_BILINEAR : TEXTURE_FILTER_POINT);
++
++    Shader postFxShader = LoadShaderFromMemory(nullptr, kPmw2PostFxFrag);
++    const int uPostTexelSize = (postFxShader.id > 0) ? GetShaderLocation(postFxShader, "uTexelSize") : -1;
++    const int uPostFxaa = (postFxShader.id > 0) ? GetShaderLocation(postFxShader, "uEnableFxaa") : -1;
++    const int uPostBloom = (postFxShader.id > 0) ? GetShaderLocation(postFxShader, "uEnableBloom") : -1;
++    const int uPostBloomInt = (postFxShader.id > 0) ? GetShaderLocation(postFxShader, "uBloomIntensity") : -1;
++    const int uPostVibrance = (postFxShader.id > 0) ? GetShaderLocation(postFxShader, "uVibrance") : -1;
++    if (postFxShader.id > 0)
++    {
++        std::cout << "[PMW2][PostFX] OpenGL 3.3 Post-Processing shader ready (FXAA + Bloom + Vibrance)" << std::endl;
++    }
  
      std::atomic<bool> gameThreadFinished{false};
  
@@ -4572,7 +4707,7 @@ index e60e0ba..2b6ed2d 100644
          if (!asyncSetting || asyncSetting[0] != '0')
          {
              auto backend = std::make_unique<GSCpuBackend>();
-@@ -2522,14 +2727,32 @@ void PS2Runtime::run()
+@@ -2522,14 +2843,32 @@ void PS2Runtime::run()
                  const uint32_t dbgGp = m_debugGp.load(std::memory_order_relaxed);
                  const auto eeSnapshot = m_eeScheduler->snapshot();
  
@@ -4605,7 +4740,7 @@ index e60e0ba..2b6ed2d 100644
                                                 << " activeThreads=" << eeSnapshot.threads.size()
                                                 << " dma=" << curDma
                                                 << " gif=" << curGif
-@@ -2541,7 +2764,91 @@ void PS2Runtime::run()
+@@ -2541,7 +2880,95 @@ void PS2Runtime::run()
          });
          uint32_t presentWidth = FB_WIDTH;
          uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
@@ -4694,11 +4829,15 @@ index e60e0ba..2b6ed2d 100644
 +            applyPmw2Fullscreen(!s_pmw2Fullscreen);
 +        }
 +        if (IsKeyPressed(KEY_F10)) cfg.showFps = !cfg.showFps;
-+        if (IsKeyPressed(KEY_F9)) cfg.stretchWidescreen = !cfg.stretchWidescreen;
++        if (IsKeyPressed(KEY_F9))
++        {
++            cfg.stretchWidescreen = !cfg.stretchWidescreen;
++            pmw2_gfx::config().trueWidescreen.store(cfg.stretchWidescreen, std::memory_order_relaxed);
++        }
  
          BeginDrawing();
          ClearBackground(BLACK);
-@@ -2549,20 +2856,101 @@ void PS2Runtime::run()
+@@ -2549,20 +2976,128 @@ void PS2Runtime::run()
          const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
          const float screenWidth = static_cast<float>(GetScreenWidth());
          const float screenHeight = static_cast<float>(GetScreenHeight());
@@ -4731,9 +4870,36 @@ index e60e0ba..2b6ed2d 100644
 +                dstWidth,
 +                dstHeight};
 +        }
++        auto &gfxCfg = pmw2_gfx::config();
++        const bool fxaaOn = gfxCfg.enableFxaa.load(std::memory_order_relaxed);
++        const bool bloomOn = gfxCfg.enableBloom.load(std::memory_order_relaxed);
++        const float bloomInt = gfxCfg.bloomIntensity.load(std::memory_order_relaxed);
++        const float vibranceVal = gfxCfg.vibrance.load(std::memory_order_relaxed);
++        const bool usePostFx = (postFxShader.id > 0) && (fxaaOn || (bloomOn && bloomInt > 0.001f) || vibranceVal > 0.001f);
++
 +        rlDrawRenderBatchActive();
 +        rlDisableColorBlend();
-+        DrawTexturePro(activeTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
++        if (usePostFx)
++        {
++            const float texelSize[2] = {
++                1.0f / static_cast<float>(std::max<int>(1, activeTex.width)),
++                1.0f / static_cast<float>(std::max<int>(1, activeTex.height))
++            };
++            const int fxaaI = fxaaOn ? 1 : 0;
++            const int bloomI = bloomOn ? 1 : 0;
++            if (uPostTexelSize >= 0) SetShaderValue(postFxShader, uPostTexelSize, texelSize, SHADER_UNIFORM_VEC2);
++            if (uPostFxaa >= 0) SetShaderValue(postFxShader, uPostFxaa, &fxaaI, SHADER_UNIFORM_INT);
++            if (uPostBloom >= 0) SetShaderValue(postFxShader, uPostBloom, &bloomI, SHADER_UNIFORM_INT);
++            if (uPostBloomInt >= 0) SetShaderValue(postFxShader, uPostBloomInt, &bloomInt, SHADER_UNIFORM_FLOAT);
++            if (uPostVibrance >= 0) SetShaderValue(postFxShader, uPostVibrance, &vibranceVal, SHADER_UNIFORM_FLOAT);
++            BeginShaderMode(postFxShader);
++            DrawTexturePro(activeTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
++            EndShaderMode();
++        }
++        else
++        {
++            DrawTexturePro(activeTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
++        }
 +        rlDrawRenderBatchActive();
 +        rlEnableColorBlend();
 +        if (cfg.showFps)
@@ -4810,7 +4976,7 @@ index e60e0ba..2b6ed2d 100644
          EndDrawing();
  
          if (WindowShouldClose())
-@@ -2579,6 +2967,8 @@ void PS2Runtime::run()
+@@ -2579,11 +3114,15 @@ void PS2Runtime::run()
          gameThread.join();
      }
  
@@ -4819,6 +4985,13 @@ index e60e0ba..2b6ed2d 100644
      if (m_debugUiInitialized && m_debugUiShutdownCallback)
      {
          m_debugUiShutdownCallback(*this, m_debugUiUserData);
+         m_debugUiInitialized = false;
+     }
++    if (postFxShader.id > 0)
++        UnloadShader(postFxShader);
+     UnloadTexture(frameTex);
+     CloseWindow();
+ 
 diff --git a/ps2xRuntime/src/lib/ps2_vfs.cpp b/ps2xRuntime/src/lib/ps2_vfs.cpp
 index aff25e6..24a2f72 100644
 --- a/ps2xRuntime/src/lib/ps2_vfs.cpp
@@ -7313,14 +7486,17 @@ index 6974254..c115218 100644
  
      // Upper opcode decoding (bits 5:0 of upper word)
 diff --git a/ps2xRuntime/src/main.cpp b/ps2xRuntime/src/main.cpp
-index 563bcbd..c116ad0 100644
+index 563bcbd..7ff809c 100644
 --- a/ps2xRuntime/src/main.cpp
 +++ b/ps2xRuntime/src/main.cpp
-@@ -1,5 +1,19 @@
+@@ -1,5 +1,69 @@
  #include "ps2_runtime.h"
  #include "games_database.h"
 +#include "game_overrides.h"
 +#include "pmw2_logger.h"
++#include "pmw2_graphics_config.h"
++#include <cmath>
++#include <cstring>
 +
 +PS2_REGISTER_GAME_OVERRIDE(
 +    "Pac-Man World 2 (PAL)",
@@ -7332,11 +7508,58 @@ index 563bcbd..c116ad0 100644
 +        const bool bound = ps2_game_overrides::bindAddressHandler(runtime, 0x00248348u, "sceCdSearchFile");
 +        std::cout << "[PMW2][Override] Bound SCEECdSearchFile (0x00248348) -> sceCdSearchFile: "
 +                  << (bound ? "OK" : "FAILED") << std::endl;
++
++        // True 16:9 Hor+ native widescreen hook on PacSetRenderCamera (0x0011ADA0)
++        static PS2Runtime::RecompiledFunction s_origPacSetRenderCamera = nullptr;
++        s_origPacSetRenderCamera = runtime.lookupFunction(0x0011ADA0u);
++        if (s_origPacSetRenderCamera)
++        {
++            runtime.registerFunction(0x0011ADA0u, [](uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
++            {
++                const uint32_t gp = static_cast<uint32_t>(_mm_extract_epi32(ctx->r[28], 0));
++                const uint32_t wsAddr = (gp - 0x3C04u) & 0x01FFFFFFu;
++                const uint32_t wantWs = pmw2_gfx::config().trueWidescreen.load(std::memory_order_relaxed) ? 1u : 0u;
++                std::memcpy(rdram + wsAddr, &wantWs, sizeof(wantWs));
++
++                static bool s_loggedWs = false;
++                if (!s_loggedWs)
++                {
++                    s_loggedWs = true;
++                    std::cout << "[PMW2][Widescreen] PacSetRenderCamera hook active: gp=0x" << std::hex << gp
++                              << " flagAddr=0x" << wsAddr << std::dec << " native16:9=" << wantWs << std::endl;
++                }
++                s_origPacSetRenderCamera(rdram, ctx, rt);
++            });
++        }
++
++        // Configurable FOV hook on SetViewScreenClipMatrix (0x0011AF98)
++        static PS2Runtime::RecompiledFunction s_origSetViewScreen = nullptr;
++        s_origSetViewScreen = runtime.lookupFunction(0x0011AF98u);
++        if (s_origSetViewScreen)
++        {
++            runtime.registerFunction(0x0011AF98u, [](uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
++            {
++                const float fovScale = std::clamp(pmw2_gfx::config().fovScale.load(std::memory_order_relaxed), 0.75f, 1.35f);
++                const float origScrz = ctx->f[12];
++                if (std::fabs(fovScale - 1.0f) > 0.001f)
++                {
++                    ctx->f[12] = origScrz / fovScale;
++                }
++                static bool s_loggedFov = false;
++                if (!s_loggedFov)
++                {
++                    s_loggedFov = true;
++                    std::cout << "[PMW2][FOV] SetViewScreenClipMatrix hook active: scrz=" << origScrz
++                              << " -> " << ctx->f[12] << " (fov_scale=" << fovScale << ")" << std::endl;
++                }
++                s_origSetViewScreen(rdram, ctx, rt);
++            });
++        }
 +    });
  #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
  #include "ps2_debug_panel.h"
  #endif
-@@ -169,6 +183,15 @@ int main(int argc, char *argv[])
+@@ -169,6 +233,15 @@ int main(int argc, char *argv[])
  #if defined(__ANDROID__)
      redirectStdioToLogcat();
  #endif
@@ -7352,7 +7575,7 @@ index 563bcbd..c116ad0 100644
      setupTerminateLogger();
  
      try
-@@ -213,6 +236,9 @@ int main(int argc, char *argv[])
+@@ -213,6 +286,9 @@ int main(int argc, char *argv[])
                  static_cast<PS2DebugPanel *>(userData)->shutdown();
              },
              &debugPanel);

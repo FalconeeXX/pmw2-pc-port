@@ -13,7 +13,7 @@ echo [2/2] Building PMW2_Launcher.exe...
 clang++ -std=c++20 -O2 -Wall -Wextra -mwindows -municode ^
     "%SRC%\pmw2_launcher.cpp" "%SRC%\pmw2_launcher.res" ^
     -o "%ROOT%\PMW2_Launcher.exe" ^
-    -static -lcomctl32 -lcomdlg32 -lshell32 -lole32 -lgdi32 -luser32
+    -static -lcomctl32 -lcomdlg32 -lshell32 -lole32 -lgdi32 -luser32 -luxtheme
 if errorlevel 1 exit /b 1
 
 echo Built: %ROOT%\PMW2_Launcher.exe

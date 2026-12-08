@@ -1,5 +1,7 @@
 #include "runtime/gs/gs_gl_backend.h"
 #include "runtime/gs/ps2_gs_memory.h"
+#include "runtime/gs/pmw2_hd_textures.h"
+#include "pmw2_graphics_config.h"
 #include "pmw2_perf_tap.h"
 
 #include <algorithm>
@@ -48,6 +50,8 @@ constexpr GLenum kGL_DYNAMIC_DRAW = 0x88E8;
     constexpr GLenum kGL_VERTEX_ARRAY_BINDING = 0x85B5;
     constexpr GLenum kGL_ARRAY_BUFFER_BINDING = 0x8894;
     constexpr GLenum kGL_ACTIVE_TEXTURE = 0x84E0;
+    constexpr GLenum kGL_TEXTURE_MAX_ANISOTROPY_EXT = 0x84FE;
+    constexpr GLenum kGL_MAX_TEXTURE_MAX_ANISOTROPY_EXT = 0x84FF;
 
     using PFNGLGENFRAMEBUFFERSPROC = void(APIENTRY *)(GLsizei, GLuint *);
     using PFNGLDELETEFRAMEBUFFERSPROC = void(APIENTRY *)(GLsizei, const GLuint *);
@@ -88,6 +92,7 @@ constexpr GLenum kGL_DYNAMIC_DRAW = 0x88E8;
     using PFNGLBLENDEQUATIONSEPARATEPROC = void(APIENTRY *)(GLenum, GLenum);
     using PFNGLBLENDFUNCSEPARATEPROC = void(APIENTRY *)(GLenum, GLenum, GLenum, GLenum);
     using PFNGLBLENDCOLORPROC = void(APIENTRY *)(GLfloat, GLfloat, GLfloat, GLfloat);
+    using PFNGLGENERATEMIPMAPPROC = void(APIENTRY *)(GLenum);
 
     struct GlProcs
     {
@@ -131,6 +136,7 @@ constexpr GLenum kGL_DYNAMIC_DRAW = 0x88E8;
         PFNGLBLENDEQUATIONSEPARATEPROC glBlendEquationSeparate = nullptr;
         PFNGLBLENDFUNCSEPARATEPROC glBlendFuncSeparate = nullptr;
         PFNGLBLENDCOLORPROC glBlendColor = nullptr;
+        PFNGLGENERATEMIPMAPPROC glGenerateMipmap = nullptr;
 
         template <typename T>
         static bool loadProc(T &fn, const char *name)
@@ -183,6 +189,7 @@ constexpr GLenum kGL_DYNAMIC_DRAW = 0x88E8;
             ok &= loadProc(glBlendEquationSeparate, "glBlendEquationSeparate");
             ok &= loadProc(glBlendFuncSeparate, "glBlendFuncSeparate");
             ok &= loadProc(glBlendColor, "glBlendColor");
+            loadProc(glGenerateMipmap, "glGenerateMipmap"); // optional
             loaded = ok;
             return ok;
         }
@@ -395,6 +402,7 @@ GSGlBackend::GSGlBackend(uint32_t internalScale)
 
 GSGlBackend::~GSGlBackend()
 {
+    pmw2_hd_tex::shutdown();
     destroyGlResources();
 }
 
@@ -403,6 +411,7 @@ void GSGlBackend::Initialize(uint8_t *vram, uint32_t vramSize)
     m_vram = vram;
     m_vramSize = vramSize;
     m_vramHelper.Initialize(vram, vramSize);
+    pmw2_hd_tex::initialize();
     m_vramGen = 1u;
 }
 
@@ -915,8 +924,15 @@ bool GSGlBackend::ensureGlInitialized()
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glBindTexture(GL_TEXTURE_2D, 0);
 
+    m_maxAnisotropy = 1.0f;
+    GLfloat maxAniso = 1.0f;
+    glGetFloatv(kGL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &maxAniso);
+    if (glGetError() == GL_NO_ERROR && maxAniso >= 1.0f)
+        m_maxAnisotropy = std::min(maxAniso, 16.0f);
+
     m_glInitialized = true;
-    std::cout << "[GSGlBackend] Initialized OpenGL 3.3 Hardware Rasterizer (scale=" << m_scale << "x)" << std::endl;
+    std::cout << "[GSGlBackend] Initialized OpenGL 3.3 Hardware Rasterizer (scale=" << m_scale
+              << "x, maxAF=" << static_cast<int>(m_maxAnisotropy) << "x)" << std::endl;
     return true;
 }
 
@@ -1139,10 +1155,12 @@ uint32_t GSGlBackend::getOrUploadTexture(const GSDrawState &state)
     key.aem = state.texa.aem ? 1u : 0u;
 
     const uint64_t curPageGen = computeTexMaxPageGen();
+    auto &gfxCfg = pmw2_gfx::config();
+    const uint64_t curSettingsGen = gfxCfg.textureSettingsGeneration.load(std::memory_order_acquire);
 
     auto &entry = m_texCache[key];
     entry.lastUsedFrame = m_frameCounter;
-    if (entry.glTex != 0u && entry.vramGen == curPageGen)
+    if (entry.glTex != 0u && entry.vramGen == curPageGen && entry.settingsGen == curSettingsGen)
     {
         addTexTotal();
         return entry.glTex;
@@ -1315,25 +1333,78 @@ uint32_t GSGlBackend::getOrUploadTexture(const GSDrawState &state)
         std::memset(dst, 0, m_texDecodeBuf.size());
     }
 
+    const uint8_t *uploadPixels = dst;
+    uint32_t uploadW = w;
+    uint32_t uploadH = h;
+    bool isHdReplacement = false;
+    pmw2_hd_tex::HdImageData hdImg{};
+
+    const bool wantDump = gfxCfg.dumpHdTextures.load(std::memory_order_relaxed);
+    const bool wantHd = gfxCfg.enableHdTextures.load(std::memory_order_relaxed) && (pmw2_hd_tex::indexedReplacementCount() > 0u);
+    if (wantDump || wantHd)
+    {
+        const uint64_t texHash = pmw2_hd_tex::computeTextureHash(dst, w, h);
+        if (wantDump)
+        {
+            pmw2_hd_tex::enqueueDump(texHash, w, h, dst);
+        }
+        if (wantHd && pmw2_hd_tex::tryLoadReplacement(texHash, hdImg))
+        {
+            uploadPixels = hdImg.rgba.data();
+            uploadW = hdImg.width;
+            uploadH = hdImg.height;
+            isHdReplacement = true;
+        }
+    }
+
     const bool newTex = (entry.glTex == 0u);
     if (newTex)
         glGenTextures(1, &entry.glTex);
     glBindTexture(GL_TEXTURE_2D, entry.glTex);
     m_glCache.boundTex = entry.glTex;
-    if (newTex)
+    if (newTex || entry.uploadedW != uploadW || entry.uploadedH != uploadH)
     {
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, dst);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8,
+                     static_cast<GLsizei>(uploadW), static_cast<GLsizei>(uploadH),
+                     0, GL_RGBA, GL_UNSIGNED_BYTE, uploadPixels);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+        entry.uploadedW = uploadW;
+        entry.uploadedH = uploadH;
     }
     else
     {
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, dst);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
+                        static_cast<GLsizei>(uploadW), static_cast<GLsizei>(uploadH),
+                        GL_RGBA, GL_UNSIGNED_BYTE, uploadPixels);
     }
-    const GLint filter = state.linearFilter ? GL_LINEAR : GL_NEAREST;
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+
+    const bool useLinear = state.linearFilter || isHdReplacement;
+    const bool useMipmaps = useLinear && gfxCfg.enableMipmaps.load(std::memory_order_relaxed) &&
+                            g_gl.glGenerateMipmap != nullptr && (uploadW > 1u || uploadH > 1u);
+    if (useMipmaps)
+    {
+        g_gl.glGenerateMipmap(GL_TEXTURE_2D);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    }
+    else
+    {
+        const GLint filter = useLinear ? GL_LINEAR : GL_NEAREST;
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+    }
+
+    if (m_maxAnisotropy > 1.0f)
+    {
+        const float reqAniso = useLinear
+                                   ? std::clamp(static_cast<float>(gfxCfg.anisotropicFiltering.load(std::memory_order_relaxed)), 1.0f, m_maxAnisotropy)
+                                   : 1.0f;
+        glTexParameterf(GL_TEXTURE_2D, kGL_TEXTURE_MAX_ANISOTROPY_EXT, reqAniso);
+    }
+
     entry.vramGen = curPageGen;
+    entry.settingsGen = curSettingsGen;
 
     // Simple LRU eviction to keep GPU texture memory bounded across long multi-level sessions
     if (m_texCache.size() > 512u)

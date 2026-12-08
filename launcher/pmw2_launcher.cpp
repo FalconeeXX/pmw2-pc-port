@@ -4,10 +4,13 @@
 #include <commctrl.h>
 #include <commdlg.h>
 #include <shellapi.h>
+#include <uxtheme.h>
 
 #include "iso9660.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -22,27 +25,54 @@ namespace fs = std::filesystem;
 namespace
 {
 
-constexpr int kWinW = 640;
-constexpr int kWinH = 490;
+constexpr int kWinW = 820;
+constexpr int kWinH = 682;
 
-constexpr int ID_EDIT_ISO = 101;
-constexpr int ID_BTN_BROWSE = 102;
-constexpr int ID_LBL_ISO_STATUS = 103;
-constexpr int ID_COMBO_RES = 104;
-constexpr int ID_COMBO_SCALE = 105;
-constexpr int ID_CHK_FULLSCREEN = 106;
-constexpr int ID_CHK_WIDESCREEN = 107;
-constexpr int ID_CHK_FPS = 108;
-constexpr int ID_CHK_SKIP_INTRO = 109;
-constexpr int ID_CHK_MODS = 110;
-constexpr int ID_PROGRESS = 111;
-constexpr int ID_LBL_PROGRESS = 112;
-constexpr int ID_BTN_PLAY = 113;
-constexpr int ID_BTN_REEXTRACT = 114;
-constexpr int ID_BTN_MODS_DIR = 115;
+// Pac-Man World 2 Arcade Dark Palette
+constexpr COLORREF kColBg         = RGB(12, 18, 40);    // Deep arcade navy
+constexpr COLORREF kColBanner     = RGB(16, 27, 68);    // Header navy
+constexpr COLORREF kColCard       = RGB(20, 32, 72);    // Card surface
+constexpr COLORREF kColCardBorder = RGB(46, 98, 214);   // Maze neon blue
+constexpr COLORREF kColGold       = RGB(255, 214, 0);   // Pac-Man yellow
+constexpr COLORREF kColGoldHover  = RGB(255, 232, 77);  // Bright Pac-Man yellow
+constexpr COLORREF kColGoldPress  = RGB(230, 184, 0);   // Pressed gold
+constexpr COLORREF kColText       = RGB(242, 246, 255); // Crisp white text
+constexpr COLORREF kColSubText    = RGB(176, 204, 255); // Soft arcade blue-white
+constexpr COLORREF kColEditBg     = RGB(13, 21, 48);    // Input dark bg
+constexpr COLORREF kColBtnBg      = RGB(28, 46, 102);   // Secondary button
+constexpr COLORREF kColBtnHover   = RGB(38, 64, 138);   // Secondary button hover
+constexpr COLORREF kColBtnDis     = RGB(24, 32, 58);    // Disabled button
+constexpr COLORREF kColOk         = RGB(92, 255, 157);  // Valid green
+constexpr COLORREF kColWarn       = RGB(255, 214, 72);  // Warning yellow
+constexpr COLORREF kColErr        = RGB(255, 108, 130); // Error red
+constexpr COLORREF kColDarkText   = RGB(12, 18, 40);    // Dark text on gold button
+
+constexpr int ID_EDIT_ISO         = 101;
+constexpr int ID_BTN_BROWSE       = 102;
+constexpr int ID_LBL_ISO_STATUS   = 103;
+constexpr int ID_COMBO_RES        = 104;
+constexpr int ID_COMBO_SCALE      = 105;
+constexpr int ID_COMBO_FOV        = 106;
+constexpr int ID_COMBO_AF         = 107;
+constexpr int ID_CHK_FULLSCREEN   = 108;
+constexpr int ID_CHK_WIDESCREEN   = 109;
+constexpr int ID_CHK_FXAA         = 110;
+constexpr int ID_CHK_BLOOM        = 111;
+constexpr int ID_CHK_FPS          = 112;
+constexpr int ID_CHK_SKIP_INTRO   = 113;
+constexpr int ID_CHK_HD_TEX       = 114;
+constexpr int ID_CHK_DUMP_TEX     = 115;
+constexpr int ID_CHK_MODS         = 116;
+constexpr int ID_LBL_HD_STATUS    = 117;
+constexpr int ID_PROGRESS         = 118;
+constexpr int ID_LBL_PROGRESS     = 119;
+constexpr int ID_BTN_PLAY         = 120;
+constexpr int ID_BTN_REEXTRACT    = 121;
+constexpr int ID_BTN_MODS_DIR     = 122;
+constexpr int ID_BTN_HD_DIR       = 123;
 
 constexpr UINT WM_EXTRACT_PROGRESS = WM_APP + 1;
-constexpr UINT WM_EXTRACT_DONE = WM_APP + 2;
+constexpr UINT WM_EXTRACT_DONE     = WM_APP + 2;
 
 struct ResolutionOption
 {
@@ -52,10 +82,38 @@ struct ResolutionOption
 };
 
 static constexpr ResolutionOption kResolutions[] = {
-    {L"1280 x 720 (HD)", 1280, 720},
-    {L"1920 x 1080 (Full HD)", 1920, 1080},
-    {L"2560 x 1440 (2K QHD)", 2560, 1440},
-    {L"3840 x 2160 (4K UHD)", 3840, 2160},
+    {L"1280 x 720  (HD)",        1280, 720},
+    {L"1600 x 900  (HD+)",       1600, 900},
+    {L"1920 x 1080 (Full HD)",   1920, 1080},
+    {L"2560 x 1440 (2K QHD)",    2560, 1440},
+    {L"3840 x 2160 (4K UHD)",    3840, 2160},
+};
+
+struct FovOption
+{
+    const wchar_t *label;
+    const char *iniValue;
+    float value;
+};
+
+static constexpr FovOption kFovOptions[] = {
+    {L"Narrow (0.90x)",     "0.90", 0.90f},
+    {L"Default (1.00x)",    "1.0",  1.00f},
+    {L"Wide (1.10x)",       "1.10", 1.10f},
+    {L"Ultra Wide (1.20x)", "1.20", 1.20f},
+};
+
+struct AfOption
+{
+    const wchar_t *label;
+    int value;
+};
+
+static constexpr AfOption kAfOptions[] = {
+    {L"16x (Recommended)", 16},
+    {L"8x",                 8},
+    {L"4x",                 4},
+    {L"Off (1x)",           1},
 };
 
 struct LauncherConfig
@@ -69,17 +127,29 @@ struct LauncherConfig
     bool showFps = true;
     bool skipIntro = false;
     bool enableMods = true;
+    bool enableHdTextures = true;
+    bool dumpHdTextures = false;
+    int anisotropicFiltering = 16;
+    bool fxaa = true;
+    bool bloom = true;
+    float fovScale = 1.0f;
 };
 
 struct AppState
 {
     HWND hwnd = nullptr;
     HFONT fontUi = nullptr;
-    HFONT fontTitle = nullptr;
     HFONT fontBold = nullptr;
+    HFONT fontSection = nullptr;
+    HFONT fontTitle = nullptr;
+    HFONT fontPlay = nullptr;
+    HBRUSH brBg = nullptr;
+    HBRUSH brCard = nullptr;
+    HBRUSH brEdit = nullptr;
     fs::path baseDir;
     LauncherConfig cfg;
     bool isoValid = false;
+    int isoStatusState = 0; // 0 = warn, 1 = ok, 2 = err
     std::atomic<bool> extracting{false};
     std::atomic<bool> cancelExtract{false};
     bool launchAfterExtract = false;
@@ -92,6 +162,21 @@ struct AppState
 };
 
 AppState g_app;
+
+void enableDarkTitleBar(HWND hwnd)
+{
+    HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+    if (!dwm) return;
+    using DwmSetWindowAttributeFn = HRESULT(WINAPI *)(HWND, DWORD, LPCVOID, DWORD);
+    auto fn = reinterpret_cast<DwmSetWindowAttributeFn>(GetProcAddress(dwm, "DwmSetWindowAttribute"));
+    if (fn)
+    {
+        const BOOL dark = TRUE;
+        fn(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
+        fn(hwnd, 19 /* legacy Win10 dark mode */, &dark, sizeof(dark));
+    }
+    FreeLibrary(dwm);
+}
 
 std::wstring utf8ToWide(const std::string &s)
 {
@@ -144,6 +229,24 @@ bool isGameDataReady(const fs::path &baseDir)
            fs::is_directory(gd / "LEVELS", ec) &&
            fs::is_directory(gd / "MODULES", ec) &&
            fs::is_directory(gd / "MOVIES", ec);
+}
+
+size_t countHdTextureFiles(const fs::path &baseDir)
+{
+    std::error_code ec;
+    const fs::path hdDir = baseDir / "mods" / "textures" / "hd";
+    if (!fs::exists(hdDir, ec) || !fs::is_directory(hdDir, ec))
+        return 0u;
+    size_t count = 0u;
+    for (const auto &e : fs::recursive_directory_iterator(hdDir, ec))
+    {
+        if (!e.is_regular_file(ec)) continue;
+        std::wstring ext = e.path().extension().wstring();
+        std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
+        if (ext == L".png" || ext == L".dds" || ext == L".tga" || ext == L".bmp")
+            ++count;
+    }
+    return count;
 }
 
 std::string trimStr(std::string s)
@@ -217,10 +320,16 @@ void loadConfigs(const fs::path &baseDir, LauncherConfig &cfg)
                 else if (k == "height") cfg.height = std::stoi(v);
                 else if (k == "gpu_scale") cfg.gpuScale = std::clamp(std::stoi(v), 1, 4);
                 else if (k == "fullscreen") cfg.fullscreen = (std::stoi(v) != 0);
-                else if (k == "widescreen_stretch") cfg.widescreen = (std::stoi(v) != 0);
+                else if (k == "widescreen_stretch" || k == "true_widescreen") cfg.widescreen = (std::stoi(v) != 0);
                 else if (k == "show_fps") cfg.showFps = (std::stoi(v) != 0);
                 else if (k == "skip_intro_movies") cfg.skipIntro = (std::stoi(v) != 0);
                 else if (k == "enable_mods") cfg.enableMods = (std::stoi(v) != 0);
+                else if (k == "enable_hd_textures") cfg.enableHdTextures = (std::stoi(v) != 0);
+                else if (k == "dump_hd_textures") cfg.dumpHdTextures = (std::stoi(v) != 0);
+                else if (k == "anisotropic_filtering") cfg.anisotropicFiltering = std::clamp(std::stoi(v), 1, 16);
+                else if (k == "fxaa") cfg.fxaa = (std::stoi(v) != 0);
+                else if (k == "bloom") cfg.bloom = (std::stoi(v) != 0);
+                else if (k == "fov_scale") cfg.fovScale = std::clamp(std::stof(v), 0.75f, 1.35f);
             }
             catch (...) {}
         }
@@ -229,14 +338,12 @@ void loadConfigs(const fs::path &baseDir, LauncherConfig &cfg)
 
 void saveConfigs(const fs::path &baseDir, const LauncherConfig &cfg)
 {
-    // Save pmw2_launcher.ini
     {
         std::ofstream out(baseDir / "pmw2_launcher.ini", std::ios::trunc);
         out << "# Pac-Man World 2 PC Port Launcher Settings\n";
         out << "iso_path = " << wideToUtf8(cfg.isoPath) << "\n";
     }
 
-    // Update pmw2_config.ini (preserving unknown keys/comments if file exists)
     const fs::path cfgPath = baseDir / "pmw2_config.ini";
     std::vector<std::string> lines;
     bool hasFile = false;
@@ -270,6 +377,9 @@ void saveConfigs(const fs::path &baseDir, const LauncherConfig &cfg)
         lines.push_back(key + " = " + val);
     };
 
+    char fovBuf[32];
+    std::snprintf(fovBuf, sizeof(fovBuf), "%.2f", cfg.fovScale);
+
     if (!hasFile)
     {
         lines = {
@@ -286,6 +396,18 @@ void saveConfigs(const fs::path &baseDir, const LauncherConfig &cfg)
             "gpu_backend = 1",
             "gpu_scale = " + std::to_string(cfg.gpuScale),
             "",
+            "[graphics]",
+            "true_widescreen = " + std::to_string(cfg.widescreen ? 1 : 0),
+            std::string("fov_scale = ") + fovBuf,
+            "anisotropic_filtering = " + std::to_string(cfg.anisotropicFiltering),
+            "enable_mipmaps = 1",
+            "fxaa = " + std::to_string(cfg.fxaa ? 1 : 0),
+            "bloom = " + std::to_string(cfg.bloom ? 1 : 0),
+            "bloom_intensity = 0.26",
+            "vibrance = 0.12",
+            "enable_hd_textures = " + std::to_string(cfg.enableHdTextures ? 1 : 0),
+            "dump_hd_textures = " + std::to_string(cfg.dumpHdTextures ? 1 : 0),
+            "",
             "[modding]",
             "enable_mods = " + std::to_string(cfg.enableMods ? 1 : 0),
             "skip_intro_movies = " + std::to_string(cfg.skipIntro ? 1 : 0),
@@ -299,6 +421,13 @@ void saveConfigs(const fs::path &baseDir, const LauncherConfig &cfg)
         setOrAppend("height", std::to_string(cfg.height));
         setOrAppend("fullscreen", std::to_string(cfg.fullscreen ? 1 : 0));
         setOrAppend("widescreen_stretch", std::to_string(cfg.widescreen ? 1 : 0));
+        setOrAppend("true_widescreen", std::to_string(cfg.widescreen ? 1 : 0));
+        setOrAppend("fov_scale", fovBuf);
+        setOrAppend("anisotropic_filtering", std::to_string(cfg.anisotropicFiltering));
+        setOrAppend("fxaa", std::to_string(cfg.fxaa ? 1 : 0));
+        setOrAppend("bloom", std::to_string(cfg.bloom ? 1 : 0));
+        setOrAppend("enable_hd_textures", std::to_string(cfg.enableHdTextures ? 1 : 0));
+        setOrAppend("dump_hd_textures", std::to_string(cfg.dumpHdTextures ? 1 : 0));
         setOrAppend("show_fps", std::to_string(cfg.showFps ? 1 : 0));
         setOrAppend("gpu_backend", "1");
         setOrAppend("gpu_scale", std::to_string(cfg.gpuScale));
@@ -327,11 +456,34 @@ void readUiToConfig(HWND hwnd, LauncherConfig &cfg)
     if (scaleIdx >= 0 && scaleIdx < 4)
         cfg.gpuScale = scaleIdx + 1;
 
-    cfg.fullscreen = (IsDlgButtonChecked(hwnd, ID_CHK_FULLSCREEN) == BST_CHECKED);
-    cfg.widescreen = (IsDlgButtonChecked(hwnd, ID_CHK_WIDESCREEN) == BST_CHECKED);
-    cfg.showFps = (IsDlgButtonChecked(hwnd, ID_CHK_FPS) == BST_CHECKED);
-    cfg.skipIntro = (IsDlgButtonChecked(hwnd, ID_CHK_SKIP_INTRO) == BST_CHECKED);
-    cfg.enableMods = (IsDlgButtonChecked(hwnd, ID_CHK_MODS) == BST_CHECKED);
+    const int fovIdx = static_cast<int>(SendDlgItemMessageW(hwnd, ID_COMBO_FOV, CB_GETCURSEL, 0, 0));
+    if (fovIdx >= 0 && fovIdx < static_cast<int>(std::size(kFovOptions)))
+        cfg.fovScale = kFovOptions[fovIdx].value;
+
+    const int afIdx = static_cast<int>(SendDlgItemMessageW(hwnd, ID_COMBO_AF, CB_GETCURSEL, 0, 0));
+    if (afIdx >= 0 && afIdx < static_cast<int>(std::size(kAfOptions)))
+        cfg.anisotropicFiltering = kAfOptions[afIdx].value;
+
+    cfg.fullscreen       = (IsDlgButtonChecked(hwnd, ID_CHK_FULLSCREEN) == BST_CHECKED);
+    cfg.widescreen       = (IsDlgButtonChecked(hwnd, ID_CHK_WIDESCREEN) == BST_CHECKED);
+    cfg.fxaa             = (IsDlgButtonChecked(hwnd, ID_CHK_FXAA) == BST_CHECKED);
+    cfg.bloom            = (IsDlgButtonChecked(hwnd, ID_CHK_BLOOM) == BST_CHECKED);
+    cfg.showFps          = (IsDlgButtonChecked(hwnd, ID_CHK_FPS) == BST_CHECKED);
+    cfg.skipIntro        = (IsDlgButtonChecked(hwnd, ID_CHK_SKIP_INTRO) == BST_CHECKED);
+    cfg.enableHdTextures = (IsDlgButtonChecked(hwnd, ID_CHK_HD_TEX) == BST_CHECKED);
+    cfg.dumpHdTextures   = (IsDlgButtonChecked(hwnd, ID_CHK_DUMP_TEX) == BST_CHECKED);
+    cfg.enableMods       = (IsDlgButtonChecked(hwnd, ID_CHK_MODS) == BST_CHECKED);
+}
+
+void refreshHdStatus(HWND hwnd)
+{
+    const size_t n = countHdTextureFiles(g_app.baseDir);
+    std::wstringstream ss;
+    if (n > 0)
+        ss << L"HD Pack: " << n << L" texture(s) ready";
+    else
+        ss << L"HD Pack: empty (drop PNGs in mods\\textures\\hd)";
+    SetDlgItemTextW(hwnd, ID_LBL_HD_STATUS, ss.str().c_str());
 }
 
 void refreshIsoStatus(HWND hwnd)
@@ -341,9 +493,10 @@ void refreshIsoStatus(HWND hwnd)
     if (g_app.cfg.isoPath.empty())
     {
         g_app.isoValid = false;
+        g_app.isoStatusState = 0;
         SetDlgItemTextW(hwnd, ID_LBL_ISO_STATUS,
-            ready ? L"Status: game_data found, but select your PS2 PAL ISO for full CD audio."
-                  : L"Status: Please select your Pac-Man World 2 (Europe PAL, SCES_508.88) PS2 ISO.");
+            ready ? L"game_data found — select your PS2 PAL ISO for full CD audio."
+                  : L"Select your Pac-Man World 2 (Europe PAL, SCES_508.88) PS2 ISO.");
     }
     else
     {
@@ -351,15 +504,17 @@ void refreshIsoStatus(HWND hwnd)
         g_app.isoValid = val.ok && val.isPmw2Pal;
         if (g_app.isoValid)
         {
+            g_app.isoStatusState = 1;
             std::wstringstream ss;
-            ss << L"Status: Valid Pac-Man World 2 PAL (SCES_508.88) — "
+            ss << L"Valid PAL ISO (SCES_508.88) — "
                << val.fileCount << L" files (" << (val.totalBytes / (1024 * 1024)) << L" MB). "
                << (ready ? L"Ready to play!" : L"Will extract on Play.");
             SetDlgItemTextW(hwnd, ID_LBL_ISO_STATUS, ss.str().c_str());
         }
         else
         {
-            std::wstring msg = L"Status: " + utf8ToWide(val.error);
+            g_app.isoStatusState = 2;
+            std::wstring msg = L"Invalid ISO: " + utf8ToWide(val.error);
             SetDlgItemTextW(hwnd, ID_LBL_ISO_STATUS, msg.c_str());
         }
     }
@@ -368,6 +523,10 @@ void refreshIsoStatus(HWND hwnd)
     EnableWindow(GetDlgItem(hwnd, ID_BTN_PLAY), !busy && (g_app.isoValid || ready));
     EnableWindow(GetDlgItem(hwnd, ID_BTN_REEXTRACT), !busy && g_app.isoValid);
     EnableWindow(GetDlgItem(hwnd, ID_BTN_BROWSE), !busy);
+    InvalidateRect(GetDlgItem(hwnd, ID_LBL_ISO_STATUS), nullptr, TRUE);
+    InvalidateRect(GetDlgItem(hwnd, ID_BTN_PLAY), nullptr, TRUE);
+    InvalidateRect(GetDlgItem(hwnd, ID_BTN_REEXTRACT), nullptr, TRUE);
+    InvalidateRect(GetDlgItem(hwnd, ID_BTN_BROWSE), nullptr, TRUE);
 }
 
 bool launchGameProcess(HWND hwnd)
@@ -393,11 +552,9 @@ bool launchGameProcess(HWND hwnd)
         return false;
     }
 
-    // Pass selected ISO via PS2X_CD_IMAGE so AUDIO.IRX always finds the user's ISO regardless of filename/location.
     if (!g_app.cfg.isoPath.empty() && fs::is_regular_file(g_app.cfg.isoPath))
         SetEnvironmentVariableW(L"PS2X_CD_IMAGE", g_app.cfg.isoPath.c_str());
 
-    // Ensure runtime DLL directory is on PATH if running from dev build tree
     const fs::path runnerDir = runner.parent_path();
     wchar_t oldPath[32768]{};
     GetEnvironmentVariableW(L"PATH", oldPath, static_cast<DWORD>(std::size(oldPath)));
@@ -506,6 +663,187 @@ void applyFont(HWND hCtrl, HFONT font)
     SendMessageW(hCtrl, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
 }
 
+void drawPacManBannerArt(HDC hdc)
+{
+    // Banner background
+    RECT bannerRc{0, 0, kWinW, 102};
+    HBRUSH brBanner = CreateSolidBrush(kColBanner);
+    FillRect(hdc, &bannerRc, brBanner);
+    DeleteObject(brBanner);
+
+    // Top & bottom maze accent lines
+    RECT topLine{0, 0, kWinW, 3};
+    HBRUSH brBlue = CreateSolidBrush(kColCardBorder);
+    FillRect(hdc, &topLine, brBlue);
+    DeleteObject(brBlue);
+
+    RECT goldLine{0, 99, kWinW, 102};
+    HBRUSH brGold = CreateSolidBrush(kColGold);
+    FillRect(hdc, &goldLine, brGold);
+
+    // Pac-Man mascot (left)
+    HPEN nullPen = static_cast<HPEN>(GetStockObject(NULL_PEN));
+    HPEN oldPen = static_cast<HPEN>(SelectObject(hdc, nullPen));
+    HBRUSH oldBrush = static_cast<HBRUSH>(SelectObject(hdc, brGold));
+    Pie(hdc, 24, 16, 94, 86, 94, 28, 94, 74);
+
+    // Pac-Man eye
+    HBRUSH brEye = CreateSolidBrush(kColBanner);
+    SelectObject(hdc, brEye);
+    Ellipse(hdc, 56, 26, 65, 35);
+    DeleteObject(brEye);
+
+    // Pac-Dots + Power Pellet (right side)
+    SelectObject(hdc, brGold);
+    const int dotYs = 51;
+    const int dotXs[] = {596, 624, 652, 680};
+    for (int x : dotXs)
+        Ellipse(hdc, x - 5, dotYs - 5, x + 5, dotYs + 5);
+    // Power Pellet
+    Ellipse(hdc, 712 - 9, dotYs - 9, 712 + 9, dotYs + 9);
+
+    // Stylized Ghost (Inky cyan) at x=748..792, y=28..74
+    HBRUSH brGhost = CreateSolidBrush(RGB(0, 224, 255));
+    SelectObject(hdc, brGhost);
+    Chord(hdc, 748, 28, 792, 72, 792, 50, 748, 50);
+    Rectangle(hdc, 748, 49, 793, 72);
+    // Ghost wavy skirt notches
+    HBRUSH brCut = CreateSolidBrush(kColBanner);
+    SelectObject(hdc, brCut);
+    Ellipse(hdc, 753, 66, 765, 78);
+    Ellipse(hdc, 765, 66, 777, 78);
+    Ellipse(hdc, 777, 66, 789, 78);
+    DeleteObject(brCut);
+    // Ghost eyes
+    HBRUSH brWhite = CreateSolidBrush(RGB(255, 255, 255));
+    SelectObject(hdc, brWhite);
+    Ellipse(hdc, 755, 40, 767, 53);
+    Ellipse(hdc, 772, 40, 784, 53);
+    DeleteObject(brWhite);
+    HBRUSH brPupil = CreateSolidBrush(RGB(24, 64, 210));
+    SelectObject(hdc, brPupil);
+    Ellipse(hdc, 756, 44, 762, 50);
+    Ellipse(hdc, 773, 44, 779, 50);
+    DeleteObject(brPupil);
+    DeleteObject(brGhost);
+
+    SelectObject(hdc, oldBrush);
+    SelectObject(hdc, oldPen);
+    DeleteObject(brGold);
+
+    // Banner title text (drawn directly for razor-sharp transparency)
+    SetBkMode(hdc, TRANSPARENT);
+    HFONT oldFont = static_cast<HFONT>(SelectObject(hdc, g_app.fontTitle));
+    SetTextColor(hdc, kColGold);
+    RECT titleRc{114, 16, 580, 54};
+    DrawTextW(hdc, L"PAC-MAN WORLD 2", -1, &titleRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    SelectObject(hdc, g_app.fontUi);
+    SetTextColor(hdc, kColSubText);
+    RECT subRc{116, 54, 580, 82};
+    DrawTextW(hdc, L"Native PC Port Launcher  \x2022  OpenGL 3.3 HD Remaster", -1, &subRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(hdc, oldFont);
+}
+
+void drawCard(HDC hdc, int x, int y, int w, int h, const wchar_t *title)
+{
+    HPEN pen = CreatePen(PS_SOLID, 2, kColCardBorder);
+    HBRUSH br = CreateSolidBrush(kColCard);
+    HPEN oldPen = static_cast<HPEN>(SelectObject(hdc, pen));
+    HBRUSH oldBr = static_cast<HBRUSH>(SelectObject(hdc, br));
+    RoundRect(hdc, x, y, x + w, y + h, 14, 14);
+    SelectObject(hdc, oldBr);
+    SelectObject(hdc, oldPen);
+    DeleteObject(br);
+    DeleteObject(pen);
+
+    SetBkMode(hdc, TRANSPARENT);
+    HFONT oldFont = static_cast<HFONT>(SelectObject(hdc, g_app.fontSection));
+    SetTextColor(hdc, kColGold);
+    RECT titleRc{x + 16, y + 10, x + w - 16, y + 34};
+    DrawTextW(hdc, title, -1, &titleRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(hdc, oldFont);
+}
+
+void drawOwnerButton(const DRAWITEMSTRUCT *dis)
+{
+    HDC hdc = dis->hDC;
+    RECT rc = dis->rcItem;
+    const bool isPlay = (dis->CtlID == ID_BTN_PLAY);
+    const bool disabled = (dis->itemState & ODS_DISABLED) != 0;
+    const bool pressed = (dis->itemState & ODS_SELECTED) != 0;
+    const bool focused = (dis->itemState & ODS_FOCUS) != 0;
+
+    // Fill outer corners with parent bg
+    FillRect(hdc, &rc, g_app.brBg);
+
+    COLORREF fillCol = kColBtnBg;
+    COLORREF borderCol = kColCardBorder;
+    COLORREF textCol = kColText;
+
+    if (isPlay)
+    {
+        if (disabled)
+        {
+            fillCol = RGB(96, 86, 40);
+            borderCol = RGB(120, 110, 60);
+            textCol = RGB(180, 180, 170);
+        }
+        else if (pressed)
+        {
+            fillCol = kColGoldPress;
+            borderCol = RGB(255, 240, 140);
+            textCol = kColDarkText;
+        }
+        else
+        {
+            fillCol = focused ? kColGoldHover : kColGold;
+            borderCol = RGB(255, 244, 160);
+            textCol = kColDarkText;
+        }
+    }
+    else
+    {
+        if (disabled)
+        {
+            fillCol = kColBtnDis;
+            borderCol = RGB(40, 52, 86);
+            textCol = RGB(120, 132, 160);
+        }
+        else if (pressed)
+        {
+            fillCol = kColBtnHover;
+            borderCol = kColGold;
+            textCol = kColGold;
+        }
+        else if (focused)
+        {
+            fillCol = kColBtnHover;
+            borderCol = kColGold;
+        }
+    }
+
+    HPEN pen = CreatePen(PS_SOLID, isPlay ? 2 : 1, borderCol);
+    HBRUSH br = CreateSolidBrush(fillCol);
+    HPEN oldPen = static_cast<HPEN>(SelectObject(hdc, pen));
+    HBRUSH oldBr = static_cast<HBRUSH>(SelectObject(hdc, br));
+    RoundRect(hdc, rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1, 10, 10);
+    SelectObject(hdc, oldBr);
+    SelectObject(hdc, oldPen);
+    DeleteObject(br);
+    DeleteObject(pen);
+
+    wchar_t text[128]{};
+    GetWindowTextW(dis->hwndItem, text, static_cast<int>(std::size(text)));
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, textCol);
+    HFONT oldFont = static_cast<HFONT>(SelectObject(hdc, isPlay ? g_app.fontPlay : g_app.fontBold));
+    if (pressed)
+        OffsetRect(&rc, 0, 1);
+    DrawTextW(hdc, text, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(hdc, oldFont);
+}
+
 LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg)
@@ -513,49 +851,53 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_CREATE:
     {
         g_app.hwnd = hwnd;
-        g_app.fontUi = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+        enableDarkTitleBar(hwnd);
+
+        g_app.brBg   = CreateSolidBrush(kColBg);
+        g_app.brCard = CreateSolidBrush(kColCard);
+        g_app.brEdit = CreateSolidBrush(kColEditBg);
+
+        g_app.fontUi = CreateFontW(-16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                    OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-        g_app.fontBold = CreateFontW(-14, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+        g_app.fontBold = CreateFontW(-16, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                      OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-        g_app.fontTitle = CreateFontW(-22, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+        g_app.fontSection = CreateFontW(-16, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        g_app.fontTitle = CreateFontW(-30, 0, 0, 0, FW_EXTRABOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        g_app.fontPlay = CreateFontW(-18, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                     OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
 
-        HWND hTitle = CreateWindowW(L"STATIC", L"Pac-Man World 2 — Native PC Port Launcher",
-            WS_CHILD | WS_VISIBLE, 20, 16, 580, 30, hwnd, nullptr, nullptr, nullptr);
-        applyFont(hTitle, g_app.fontTitle);
-
-        HWND hSub = CreateWindowW(L"STATIC", L"Select your own legal PS2 Europe PAL (SCES_508.88) ISO. Zero copyrighted assets are included.",
-            WS_CHILD | WS_VISIBLE, 20, 48, 590, 20, hwnd, nullptr, nullptr, nullptr);
-        applyFont(hSub, g_app.fontUi);
-
-        // ISO Group
-        HWND hGrpIso = CreateWindowW(L"BUTTON", L" PS2 Disc Image (SCES_508.88) ",
-            WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 20, 78, 584, 96, hwnd, nullptr, nullptr, nullptr);
-        applyFont(hGrpIso, g_app.fontBold);
-
+        // Card 1: PS2 Disc Image (y=118..230)
         HWND hEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", g_app.cfg.isoPath.c_str(),
-            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_READONLY, 34, 104, 446, 26, hwnd, reinterpret_cast<HMENU>(ID_EDIT_ISO), nullptr, nullptr);
+            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_READONLY,
+            40, 156, 592, 32, hwnd, reinterpret_cast<HMENU>(ID_EDIT_ISO), nullptr, nullptr);
         applyFont(hEdit, g_app.fontUi);
 
         HWND hBrowse = CreateWindowW(L"BUTTON", L"Browse ISO...",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 488, 103, 102, 28, hwnd, reinterpret_cast<HMENU>(ID_BTN_BROWSE), nullptr, nullptr);
-        applyFont(hBrowse, g_app.fontUi);
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+            644, 155, 136, 34, hwnd, reinterpret_cast<HMENU>(ID_BTN_BROWSE), nullptr, nullptr);
+        applyFont(hBrowse, g_app.fontBold);
 
         HWND hIsoStat = CreateWindowW(L"STATIC", L"",
-            WS_CHILD | WS_VISIBLE, 34, 140, 556, 24, hwnd, reinterpret_cast<HMENU>(ID_LBL_ISO_STATUS), nullptr, nullptr);
-        applyFont(hIsoStat, g_app.fontUi);
+            WS_CHILD | WS_VISIBLE | SS_ENDELLIPSIS,
+            40, 196, 740, 24, hwnd, reinterpret_cast<HMENU>(ID_LBL_ISO_STATUS), nullptr, nullptr);
+        applyFont(hIsoStat, g_app.fontBold);
 
-        // Settings Group
-        HWND hGrpCfg = CreateWindowW(L"BUTTON", L" Display & Game Settings ",
-            WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 20, 186, 584, 152, hwnd, nullptr, nullptr, nullptr);
-        applyFont(hGrpCfg, g_app.fontBold);
+        // Card 2: Display & Graphics (y=244..428)
+        auto mkLabel = [&](const wchar_t *text, int x, int y, int w)
+        {
+            HWND h = CreateWindowW(L"STATIC", text, WS_CHILD | WS_VISIBLE,
+                x, y, w, 24, hwnd, nullptr, nullptr, nullptr);
+            applyFont(h, g_app.fontBold);
+            return h;
+        };
 
-        HWND hLblRes = CreateWindowW(L"STATIC", L"Resolution:", WS_CHILD | WS_VISIBLE, 34, 216, 90, 22, hwnd, nullptr, nullptr, nullptr);
-        applyFont(hLblRes, g_app.fontUi);
+        mkLabel(L"Resolution:", 40, 286, 102);
         HWND hComboRes = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-            126, 212, 190, 160, hwnd, reinterpret_cast<HMENU>(ID_COMBO_RES), nullptr, nullptr);
+            146, 282, 232, 200, hwnd, reinterpret_cast<HMENU>(ID_COMBO_RES), nullptr, nullptr);
         applyFont(hComboRes, g_app.fontUi);
-        int selectedRes = 1;
+        int selectedRes = 2;
         for (int i = 0; i < static_cast<int>(std::size(kResolutions)); ++i)
         {
             SendMessageW(hComboRes, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(kResolutions[i].label));
@@ -564,53 +906,176 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         SendMessageW(hComboRes, CB_SETCURSEL, selectedRes, 0);
 
-        HWND hLblScale = CreateWindowW(L"STATIC", L"3D Scale:", WS_CHILD | WS_VISIBLE, 342, 216, 70, 22, hwnd, nullptr, nullptr, nullptr);
-        applyFont(hLblScale, g_app.fontUi);
+        mkLabel(L"3D Scale:", 408, 286, 94);
         HWND hComboScale = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-            416, 212, 174, 160, hwnd, reinterpret_cast<HMENU>(ID_COMBO_SCALE), nullptr, nullptr);
+            506, 282, 274, 200, hwnd, reinterpret_cast<HMENU>(ID_COMBO_SCALE), nullptr, nullptr);
         applyFont(hComboScale, g_app.fontUi);
         const wchar_t *scales[] = {L"1x (PS2 Native)", L"2x (HD Recommended)", L"3x (2K Sharp)", L"4x (4K Ultra)"};
         for (auto *sc : scales)
             SendMessageW(hComboScale, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(sc));
         SendMessageW(hComboScale, CB_SETCURSEL, std::clamp(g_app.cfg.gpuScale - 1, 0, 3), 0);
 
-        auto mkChk = [&](const wchar_t *text, int id, int x, int y, int w, bool checked)
+        mkLabel(L"Camera FOV:", 40, 326, 102);
+        HWND hComboFov = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
+            146, 322, 232, 200, hwnd, reinterpret_cast<HMENU>(ID_COMBO_FOV), nullptr, nullptr);
+        applyFont(hComboFov, g_app.fontUi);
+        int selectedFov = 1;
+        float bestDiff = 99.0f;
+        for (int i = 0; i < static_cast<int>(std::size(kFovOptions)); ++i)
+        {
+            SendMessageW(hComboFov, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(kFovOptions[i].label));
+            const float d = std::fabs(kFovOptions[i].value - g_app.cfg.fovScale);
+            if (d < bestDiff) { bestDiff = d; selectedFov = i; }
+        }
+        SendMessageW(hComboFov, CB_SETCURSEL, selectedFov, 0);
+
+        mkLabel(L"Anisotropic:", 408, 326, 94);
+        HWND hComboAf = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
+            506, 322, 274, 200, hwnd, reinterpret_cast<HMENU>(ID_COMBO_AF), nullptr, nullptr);
+        applyFont(hComboAf, g_app.fontUi);
+        int selectedAf = 0;
+        for (int i = 0; i < static_cast<int>(std::size(kAfOptions)); ++i)
+        {
+            SendMessageW(hComboAf, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(kAfOptions[i].label));
+            if (kAfOptions[i].value == g_app.cfg.anisotropicFiltering)
+                selectedAf = i;
+        }
+        SendMessageW(hComboAf, CB_SETCURSEL, selectedAf, 0);
+
+        auto mkChk = [&](const wchar_t *text, int id, int x, int y, int w, bool checked, bool bold = false)
         {
             HWND h = CreateWindowW(L"BUTTON", text, WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                x, y, w, 24, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr, nullptr);
-            applyFont(h, g_app.fontUi);
+                x, y, w, 26, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr, nullptr);
+            SetWindowTheme(h, L"", L"");
+            applyFont(h, bold ? g_app.fontBold : g_app.fontUi);
             CheckDlgButton(hwnd, id, checked ? BST_CHECKED : BST_UNCHECKED);
+            return h;
         };
-        mkChk(L"Fullscreen (F11 / Alt+Enter)", ID_CHK_FULLSCREEN, 34, 254, 240, g_app.cfg.fullscreen);
-        mkChk(L"Widescreen 16:9 (F9)", ID_CHK_WIDESCREEN, 342, 254, 230, g_app.cfg.widescreen);
-        mkChk(L"Show FPS Counter (F10)", ID_CHK_FPS, 34, 286, 240, g_app.cfg.showFps);
-        mkChk(L"Skip Intro Movies", ID_CHK_SKIP_INTRO, 342, 286, 230, g_app.cfg.skipIntro);
-        mkChk(L"Enable Custom Mods (./mods/)", ID_CHK_MODS, 34, 314, 260, g_app.cfg.enableMods);
 
-        // Progress bar
+        mkChk(L"Fullscreen (F11)",           ID_CHK_FULLSCREEN, 40,  364, 175, g_app.cfg.fullscreen);
+        mkChk(L"True 16:9 Widescreen (F9)",  ID_CHK_WIDESCREEN, 224, 364, 236, g_app.cfg.widescreen);
+        mkChk(L"FXAA Anti-Aliasing",         ID_CHK_FXAA,       472, 364, 174, g_app.cfg.fxaa);
+        mkChk(L"Bloom Glow",                 ID_CHK_BLOOM,      652, 364, 130, g_app.cfg.bloom);
+        mkChk(L"Show FPS Counter (F10)",     ID_CHK_FPS,        40,  394, 230, g_app.cfg.showFps);
+        mkChk(L"Skip Intro Movies",          ID_CHK_SKIP_INTRO, 280, 394, 210, g_app.cfg.skipIntro);
+
+        // Card 3: HD Texture Pack & Modding (y=442..554)
+        mkChk(L"Enable HD Texture Pack (./mods/textures/hd/)", ID_CHK_HD_TEX, 40, 480, 390, g_app.cfg.enableHdTextures, true);
+
+        HWND hHdStat = CreateWindowW(L"STATIC", L"",
+            WS_CHILD | WS_VISIBLE | SS_RIGHT | SS_ENDELLIPSIS,
+            436, 482, 344, 24, hwnd, reinterpret_cast<HMENU>(ID_LBL_HD_STATUS), nullptr, nullptr);
+        applyFont(hHdStat, g_app.fontUi);
+
+        mkChk(L"Enable Custom Mods (./mods/)",                  ID_CHK_MODS,     40,  514, 280, g_app.cfg.enableMods);
+        mkChk(L"Dump Original Textures (for pack creators)",    ID_CHK_DUMP_TEX, 336, 514, 420, g_app.cfg.dumpHdTextures);
+
+        // Progress bar + status
         HWND hProg = CreateWindowExW(0, PROGRESS_CLASSW, nullptr, WS_CHILD | WS_VISIBLE | PBS_SMOOTH,
-            20, 352, 584, 20, hwnd, reinterpret_cast<HMENU>(ID_PROGRESS), nullptr, nullptr);
+            24, 568, 772, 14, hwnd, reinterpret_cast<HMENU>(ID_PROGRESS), nullptr, nullptr);
+        SetWindowTheme(hProg, L"", L"");
         SendMessageW(hProg, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
+        SendMessageW(hProg, PBM_SETBKCOLOR, 0, static_cast<LPARAM>(kColCard));
+        SendMessageW(hProg, PBM_SETBARCOLOR, 0, static_cast<LPARAM>(kColGold));
 
-        HWND hLblProg = CreateWindowW(L"STATIC", L"Ready.", WS_CHILD | WS_VISIBLE,
-            20, 376, 584, 20, hwnd, reinterpret_cast<HMENU>(ID_LBL_PROGRESS), nullptr, nullptr);
+        HWND hLblProg = CreateWindowW(L"STATIC", L"Ready. Configure your settings and click PLAY!",
+            WS_CHILD | WS_VISIBLE, 24, 588, 772, 22, hwnd, reinterpret_cast<HMENU>(ID_LBL_PROGRESS), nullptr, nullptr);
         applyFont(hLblProg, g_app.fontUi);
 
-        // Action buttons
-        HWND hModsBtn = CreateWindowW(L"BUTTON", L"Open Mods Folder",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 20, 408, 140, 36, hwnd, reinterpret_cast<HMENU>(ID_BTN_MODS_DIR), nullptr, nullptr);
-        applyFont(hModsBtn, g_app.fontUi);
+        // Bottom Action Buttons
+        auto mkBtn = [&](const wchar_t *text, int id, int x, int y, int w, int h)
+        {
+            HWND b = CreateWindowW(L"BUTTON", text, WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                x, y, w, h, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr, nullptr);
+            applyFont(b, id == ID_BTN_PLAY ? g_app.fontPlay : g_app.fontBold);
+            return b;
+        };
 
-        HWND hReextBtn = CreateWindowW(L"BUTTON", L"Re-extract ISO",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 170, 408, 130, 36, hwnd, reinterpret_cast<HMENU>(ID_BTN_REEXTRACT), nullptr, nullptr);
-        applyFont(hReextBtn, g_app.fontUi);
+        mkBtn(L"HD Textures",          ID_BTN_HD_DIR,    24,  622, 136, 42);
+        mkBtn(L"Mods Folder",          ID_BTN_MODS_DIR,  170, 622, 136, 42);
+        mkBtn(L"Re-extract ISO",       ID_BTN_REEXTRACT, 316, 622, 146, 42);
+        mkBtn(L"PLAY PAC-MAN WORLD 2", ID_BTN_PLAY,      516, 618, 280, 48);
 
-        HWND hPlayBtn = CreateWindowW(L"BUTTON", L"Play Pac-Man World 2",
-            WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 384, 404, 220, 42, hwnd, reinterpret_cast<HMENU>(ID_BTN_PLAY), nullptr, nullptr);
-        applyFont(hPlayBtn, g_app.fontBold);
-
+        refreshHdStatus(hwnd);
         refreshIsoStatus(hwnd);
         return 0;
+    }
+
+    case WM_PAINT:
+    {
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        FillRect(hdc, &rc, g_app.brBg);
+
+        drawPacManBannerArt(hdc);
+        drawCard(hdc, 24, 118, 772, 112, L"PS2 DISC IMAGE (EUROPE PAL — SCES_508.88)");
+        drawCard(hdc, 24, 244, 772, 184, L"DISPLAY & GRAPHICS (OPENGL 3.3)");
+        drawCard(hdc, 24, 442, 772, 112, L"HD TEXTURE PACK & MODDING");
+
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+
+    case WM_DRAWITEM:
+    {
+        const auto *dis = reinterpret_cast<const DRAWITEMSTRUCT *>(lp);
+        if (dis && dis->CtlType == ODT_BUTTON)
+        {
+            drawOwnerButton(dis);
+            return TRUE;
+        }
+        break;
+    }
+
+    case WM_CTLCOLORSTATIC:
+    {
+        HDC hdc = reinterpret_cast<HDC>(wp);
+        HWND hCtrl = reinterpret_cast<HWND>(lp);
+        const int id = GetDlgCtrlID(hCtrl);
+        SetBkMode(hdc, OPAQUE);
+        if (id == ID_LBL_PROGRESS)
+        {
+            SetTextColor(hdc, kColSubText);
+            SetBkColor(hdc, kColBg);
+            return reinterpret_cast<LRESULT>(g_app.brBg);
+        }
+        SetBkColor(hdc, kColCard);
+        if (id == ID_LBL_ISO_STATUS)
+        {
+            SetTextColor(hdc, g_app.isoStatusState == 1 ? kColOk : (g_app.isoStatusState == 2 ? kColErr : kColWarn));
+        }
+        else if (id == ID_LBL_HD_STATUS)
+        {
+            SetTextColor(hdc, countHdTextureFiles(g_app.baseDir) > 0 ? kColOk : kColSubText);
+        }
+        else if (id == ID_CHK_HD_TEX)
+        {
+            SetTextColor(hdc, kColGold);
+        }
+        else
+        {
+            SetTextColor(hdc, kColText);
+        }
+        return reinterpret_cast<LRESULT>(g_app.brCard);
+    }
+
+    case WM_CTLCOLORBTN:
+    {
+        HDC hdc = reinterpret_cast<HDC>(wp);
+        SetBkMode(hdc, OPAQUE);
+        SetBkColor(hdc, kColCard);
+        SetTextColor(hdc, kColText);
+        return reinterpret_cast<LRESULT>(g_app.brCard);
+    }
+
+    case WM_CTLCOLOREDIT:
+    {
+        HDC hdc = reinterpret_cast<HDC>(wp);
+        SetTextColor(hdc, kColText);
+        SetBkColor(hdc, kColEditBg);
+        return reinterpret_cast<LRESULT>(g_app.brEdit);
     }
 
     case WM_COMMAND:
@@ -621,6 +1086,16 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case ID_BTN_BROWSE:
             browseIso(hwnd);
             return 0;
+
+        case ID_BTN_HD_DIR:
+        {
+            const fs::path hdDir = g_app.baseDir / "mods" / "textures" / "hd";
+            std::error_code ec;
+            fs::create_directories(hdDir, ec);
+            ShellExecuteW(hwnd, L"open", hdDir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            refreshHdStatus(hwnd);
+            return 0;
+        }
 
         case ID_BTN_MODS_DIR:
         {
@@ -702,7 +1177,12 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             g_app.worker.join();
         if (g_app.fontUi) DeleteObject(g_app.fontUi);
         if (g_app.fontBold) DeleteObject(g_app.fontBold);
+        if (g_app.fontSection) DeleteObject(g_app.fontSection);
         if (g_app.fontTitle) DeleteObject(g_app.fontTitle);
+        if (g_app.fontPlay) DeleteObject(g_app.fontPlay);
+        if (g_app.brBg) DeleteObject(g_app.brBg);
+        if (g_app.brCard) DeleteObject(g_app.brCard);
+        if (g_app.brEdit) DeleteObject(g_app.brEdit);
         PostQuitMessage(0);
         return 0;
     }
@@ -713,7 +1193,6 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow)
 {
-    // Headless CLI verification hook: PMW2_Launcher.exe --verify-iso "<path>"
     if (lpCmdLine && wcsstr(lpCmdLine, L"--verify-iso") != nullptr)
     {
         int argc = 0;
@@ -741,6 +1220,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow)
         return rc;
     }
 
+    SetProcessDPIAware();
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&icc);
 
@@ -752,7 +1232,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow)
     wc.lpfnWndProc = wndProc;
     wc.hInstance = hInst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    wc.hbrBackground = nullptr;
     wc.lpszClassName = L"PMW2LauncherWindow";
     RegisterClassExW(&wc);
 

@@ -46,6 +46,16 @@
         "bilinear_filter": "1",
         "gpu_backend": "1",
         "gpu_scale": "2",
+        "true_widescreen": "1",
+        "fov_scale": "1.0",
+        "anisotropic_filtering": "16",
+        "enable_mipmaps": "1",
+        "fxaa": "1",
+        "bloom": "1",
+        "bloom_intensity": "0.26",
+        "vibrance": "0.12",
+        "enable_hd_textures": "1",
+        "dump_hd_textures": "0",
         "enable_mods": "1",
         "skip_intro_movies": "0",
         "start_level": "-1",
@@ -62,6 +72,9 @@
     ],
     "mods": [
       { "path": "{install}/mods" }
+    ],
+    "textures": [
+      { "path": "{install}/mods/textures/hd" }
     ]
   },
   "settings": [
@@ -106,12 +119,83 @@
       "id": "aspect",
       "label": "Aspect ratio",
       "group": "Display",
-      "help": "16:9 widescreen fills modern monitors (also toggleable in-game with F9).",
+      "help": "True 16:9 Hor+ uses the engine's native widescreen projection and proportional HUD (also toggleable in-game with F9).",
       "choices": [
-        { "label": "16:9 Widescreen", "set": { "widescreen_stretch": "1" } },
-        { "label": "4:3 Original", "set": { "widescreen_stretch": "0" } }
+        { "label": "True 16:9 Widescreen (Hor+)", "set": { "widescreen_stretch": "1", "true_widescreen": "1" } },
+        { "label": "4:3 Original", "set": { "widescreen_stretch": "0", "true_widescreen": "0" } }
       ],
-      "defaults": { "widescreen_stretch": "1" }
+      "defaults": { "widescreen_stretch": "1", "true_widescreen": "1" }
+    },
+    {
+      "id": "fov",
+      "label": "Camera FOV",
+      "group": "Display",
+      "help": "Adjusts the 3D camera field of view.",
+      "choices": [
+        { "label": "Narrow (0.90x)", "set": { "fov_scale": "0.90" } },
+        { "label": "Default (1.00x)", "set": { "fov_scale": "1.0" } },
+        { "label": "Wide (1.10x)", "set": { "fov_scale": "1.10" } },
+        { "label": "Ultra Wide (1.20x)", "set": { "fov_scale": "1.20" } }
+      ],
+      "defaults": { "fov_scale": "1.0" }
+    },
+    {
+      "id": "hd_textures",
+      "label": "HD Texture Pack",
+      "group": "Graphics",
+      "help": "Enable or disable custom HD replacement textures loaded from mods/textures/hd/.",
+      "choices": [
+        { "label": "Enabled", "set": { "enable_hd_textures": "1" } },
+        { "label": "Disabled (Original PS2)", "set": { "enable_hd_textures": "0" } }
+      ],
+      "defaults": { "enable_hd_textures": "1" }
+    },
+    {
+      "id": "af",
+      "label": "Anisotropic filtering",
+      "group": "Graphics",
+      "help": "Sharpens angled floor and wall textures at minimal GPU cost.",
+      "choices": [
+        { "label": "16x (Recommended)", "set": { "anisotropic_filtering": "16" } },
+        { "label": "8x", "set": { "anisotropic_filtering": "8" } },
+        { "label": "4x", "set": { "anisotropic_filtering": "4" } },
+        { "label": "Off", "set": { "anisotropic_filtering": "1" } }
+      ],
+      "defaults": { "anisotropic_filtering": "16" }
+    },
+    {
+      "id": "fxaa",
+      "label": "Anti-Aliasing (FXAA)",
+      "group": "Graphics",
+      "help": "Smooths jagged 3D edges in the OpenGL 3.3 post-processing pass.",
+      "choices": [
+        { "label": "On", "set": { "fxaa": "1" } },
+        { "label": "Off", "set": { "fxaa": "0" } }
+      ],
+      "defaults": { "fxaa": "1" }
+    },
+    {
+      "id": "bloom",
+      "label": "Emissive Bloom",
+      "group": "Graphics",
+      "help": "Subtle glow around bright Pac-Dots, Golden Fruit, and Power Pellets.",
+      "choices": [
+        { "label": "On", "set": { "bloom": "1" } },
+        { "label": "Off", "set": { "bloom": "0" } }
+      ],
+      "defaults": { "bloom": "1" }
+    },
+    {
+      "id": "dump_textures",
+      "label": "Dump original textures",
+      "group": "Graphics",
+      "advanced": true,
+      "help": "Exports unique PS2 textures to mods/textures/dump/ for creating HD texture packs.",
+      "choices": [
+        { "label": "Off", "set": { "dump_hd_textures": "0" } },
+        { "label": "On (Dump PNGs)", "set": { "dump_hd_textures": "1" } }
+      ],
+      "defaults": { "dump_hd_textures": "0" }
     },
     {
       "id": "filter",
@@ -176,6 +260,12 @@
       "label": "Memory Card (mc0)",
       "help": "Your PS2 Memory Card save files.",
       "open": "saves"
+    },
+    {
+      "id": "textures",
+      "label": "HD Texture Pack folder",
+      "help": "Drop HD replacement PNG/DDS textures here (enable HD Texture Pack in Graphics settings).",
+      "open": "textures"
     },
     {
       "id": "mods",

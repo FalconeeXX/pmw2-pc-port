@@ -133,6 +133,9 @@ private:
         uint32_t glTex = 0;
         uint64_t vramGen = 0;
         uint64_t lastUsedFrame = 0;
+        uint32_t uploadedW = 0;
+        uint32_t uploadedH = 0;
+        uint64_t settingsGen = 0;
     };
 
     struct GlVertex
@@ -174,6 +177,7 @@ private:
     // OpenGL resources (accessed strictly on the host GL thread)
     bool m_glInitialized = false;
     bool m_glFailed = false;
+    float m_maxAnisotropy = 1.0f;
     uint32_t m_program = 0;
     uint32_t m_vao = 0;
     uint32_t m_vbo = 0;
