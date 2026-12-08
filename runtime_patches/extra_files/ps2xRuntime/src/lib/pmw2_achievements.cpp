@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 
 #ifdef PMW2_HAS_RECOMP_ACHIEVEMENTS
@@ -87,7 +88,16 @@ namespace pmw2_achievements
         uint32_t g_rdramSize = 0u;
         std::atomic<bool> g_initialized{false};
         std::atomic<bool> g_connected{false};
+        std::atomic<bool> g_casualMode{false};
         std::atomic<bool> g_loggedOnce{false};
+        std::mutex g_presenceMutex;
+        std::string g_presenceText{"Main Menu"};
+
+        void setPresenceText(const char *txt)
+        {
+            std::lock_guard<std::mutex> lock(g_presenceMutex);
+            g_presenceText = (txt && txt[0] != '\0') ? txt : "Pac-Land";
+        }
 
         constexpr uint32_t kLevelStatsBase = 0x004AF7F0u;
         constexpr uint32_t kLevelStatsStride = 0x88u;
@@ -249,12 +259,14 @@ namespace pmw2_achievements
             {
                 std::snprintf(buf, sizeof(buf), "%s - %s", meta->worldName, meta->displayName);
             }
+            setPresenceText(buf);
             rl_ach_presence(buf);
         }
         else if (levelId >= 0)
         {
             char buf[64];
             std::snprintf(buf, sizeof(buf), "Exploring Pac-Land (Stage %d)", levelId);
+            setPresenceText(buf);
             rl_ach_presence(buf);
         }
 #else
@@ -351,6 +363,7 @@ namespace pmw2_achievements
 
     void onCheatOrMod(const char *reason)
     {
+        g_casualMode.store(true, std::memory_order_release);
 #ifdef PMW2_HAS_RECOMP_ACHIEVEMENTS
         if (!g_initialized.load(std::memory_order_acquire))
             return;
@@ -363,5 +376,16 @@ namespace pmw2_achievements
     bool isConnected()
     {
         return g_connected.load(std::memory_order_acquire);
+    }
+
+    bool isCasualMode()
+    {
+        return g_casualMode.load(std::memory_order_acquire);
+    }
+
+    std::string currentPresence()
+    {
+        std::lock_guard<std::mutex> lock(g_presenceMutex);
+        return g_presenceText;
     }
 } // namespace pmw2_achievements

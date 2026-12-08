@@ -89,7 +89,7 @@ index 4d4feff..524fa38 100644
      }
  }
 diff --git a/ps2xIOP/src/emulator/imports/iop_cdvd.cpp b/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
-index 8589e09..3e6e8ff 100644
+index 8589e09..14233b2 100644
 --- a/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
 +++ b/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
 @@ -7,6 +7,8 @@
@@ -101,7 +101,43 @@ index 8589e09..3e6e8ff 100644
  #include <ctime>
  #include <array>
  #include <cctype>
-@@ -210,6 +212,11 @@ namespace ps2x::iop::detail
+@@ -97,18 +99,18 @@ namespace ps2x::iop::detail
+             return name;
+         }
+ 
+-        size_t directoryRecordSize(size_t identifierSize)
++        size_t directoryRecordSize(size_t identifierSize, bool ensureNullTerminated = false)
+         {
+-            const size_t unpadded = 33u + identifierSize;
++            const size_t unpadded = 33u + identifierSize + (ensureNullTerminated ? 1u : 0u);
+             return unpadded + (unpadded & 1u);
+         }
+ 
+-        uint32_t directoryBytesFor(const std::vector<size_t> &identifierSizes)
++        uint32_t directoryBytesFor(const std::vector<size_t> &identifierSizes, bool ensureNullTerminated = false)
+         {
+             uint64_t cursor = 0u;
+             for (const size_t identifierSize : identifierSizes)
+             {
+-                const uint64_t recordSize = directoryRecordSize(identifierSize);
++                const uint64_t recordSize = directoryRecordSize(identifierSize, ensureNullTerminated);
+                 const uint64_t sectorOffset = cursor % kSectorSize;
+                 if (sectorOffset + recordSize > kSectorSize)
+                     cursor += kSectorSize - sectorOffset;
+@@ -139,9 +141,10 @@ namespace ps2x::iop::detail
+                                     uint32_t size,
+                                     bool directory,
+                                     const uint8_t *identifier,
+-                                    size_t identifierSize)
++                                    size_t identifierSize,
++                                    bool ensureNullTerminated = false)
+         {
+-            const size_t recordSize = directoryRecordSize(identifierSize);
++            const size_t recordSize = directoryRecordSize(identifierSize, ensureNullTerminated);
+             std::memset(destination, 0, recordSize);
+             destination[0] = static_cast<uint8_t>(recordSize);
+             writeBoth32(destination + 2u, lsn);
+@@ -210,6 +213,11 @@ namespace ps2x::iop::detail
              const uint32_t a0 = cpu.gpr[4];
              const uint32_t a1 = cpu.gpr[5];
              const uint32_t a2 = cpu.gpr[6];
@@ -113,21 +149,93 @@ index 8589e09..3e6e8ff 100644
  
              switch (ordinal)
              {
-@@ -507,7 +514,12 @@ namespace ps2x::iop::detail
+@@ -495,6 +503,15 @@ namespace ps2x::iop::detail
+             if (!addDirectory(0u, rootPath))
+                 return false;
+ 
++            // Namco Homtek AUDIO.IRX (Pac-Man World 2 PAL SCES_508.88):
++            // 1) Reads 20 directory sectors starting directly at hardcoded LSN 261 (0x105)
++            //    and scans the first 19 sectors (0x9800 bytes) in dvdOpen().
++            // 2) Calls strcmp(dir + 33, targetName) without checking name_length, relying on
++            //    Sony CDVDGEN's trailing zero System-Use bytes after every filename (even odd-length ones
++            //    like MMENU.MUS;1 and LOADSCR.MUS;1!).
++            std::error_code pmw2Ec;
++            const bool isPmw2PalRoot = std::filesystem::is_regular_file(rootPath / "SCES_508.88", pmw2Ec) && !pmw2Ec;
++
+             for (IsoNode &node : nodes)
+             {
+                 if (!node.directory)
+@@ -503,17 +520,43 @@ namespace ps2x::iop::detail
+                 identifierSizes.reserve(node.children.size() + 2u);
+                 for (const size_t child : node.children)
+                     identifierSizes.push_back(nodes[child].identifier.size());
+-                node.size = directoryBytesFor(identifierSizes);
++                node.size = directoryBytesFor(identifierSizes, isPmw2PalRoot);
                  node.sectors = node.size / kSectorSize;
              }
  
 -            uint32_t cursor = kFirstDirectoryLsn;
-+            // Namco Homtek AUDIO.IRX (Pac-Man World 2 PAL SCES_508.88) reads 20 directory sectors
-+            // starting directly at hardcoded LSN 261 (0x105) without reading PVD sector 16.
-+            // Place virtual ISO directory records at LSN 261 when running from extracted game_data.
-+            std::error_code pmw2Ec;
-+            const bool isPmw2PalRoot = std::filesystem::is_regular_file(rootPath / "SCES_508.88", pmw2Ec) && !pmw2Ec;
+-            for (IsoNode &node : nodes)
 +            uint32_t cursor = isPmw2PalRoot ? 261u : kFirstDirectoryLsn;
++            if (isPmw2PalRoot)
+             {
+-                if (!node.directory)
+-                    continue;
+-                node.lsn = cursor;
+-                cursor += node.sectors;
++                // Place ROOT, MUSIC, and SOUND first inside LSN 261..279 so AUDIO.IRX always finds them
++                // even if extra directories (mc0, mc1, mods) exist under game_data.
++                nodes[0].lsn = cursor;
++                cursor += nodes[0].sectors;
++                for (size_t i = 1u; i < nodes.size(); ++i)
++                {
++                    if (nodes[i].directory && (nodes[i].identifier == "MUSIC" || nodes[i].identifier == "SOUND"))
++                    {
++                        nodes[i].lsn = cursor;
++                        cursor += nodes[i].sectors;
++                    }
++                }
++                for (size_t i = 1u; i < nodes.size(); ++i)
++                {
++                    if (nodes[i].directory && nodes[i].lsn == 0u)
++                    {
++                        nodes[i].lsn = cursor;
++                        cursor += nodes[i].sectors;
++                    }
++                }
++            }
++            else
++            {
++                for (IsoNode &node : nodes)
++                {
++                    if (!node.directory)
++                        continue;
++                    node.lsn = cursor;
++                    cursor += node.sectors;
++                }
+             }
              for (IsoNode &node : nodes)
              {
-                 if (!node.directory)
-@@ -632,6 +644,11 @@ namespace ps2x::iop::detail
+@@ -557,7 +600,7 @@ namespace ps2x::iop::detail
+                 size_t offset = 0u;
+                 const auto appendRecord = [&](const IsoNode &entry, const uint8_t *identifier, size_t identifierSize)
+                 {
+-                    const size_t recordSize = directoryRecordSize(identifierSize);
++                    const size_t recordSize = directoryRecordSize(identifierSize, isPmw2PalRoot);
+                     const size_t sectorOffset = offset % kSectorSize;
+                     if (sectorOffset + recordSize > kSectorSize)
+                         offset += kSectorSize - sectorOffset;
+@@ -566,7 +609,8 @@ namespace ps2x::iop::detail
+                                                    entry.size,
+                                                    entry.directory,
+                                                    identifier,
+-                                                   identifierSize);
++                                                   identifierSize,
++                                                   isPmw2PalRoot);
+                 };
+                 const uint8_t selfIdentifier = 0u;
+                 const uint8_t parentIdentifier = 1u;
+@@ -632,6 +676,11 @@ namespace ps2x::iop::detail
  
              const std::string guestPath = memory.readString(nameAddress, 1024u);
              IsoNode *node = findVirtualIsoNode(guestPath);
@@ -139,7 +247,7 @@ index 8589e09..3e6e8ff 100644
              if (!node)
                  return false;
  
-@@ -731,9 +748,13 @@ namespace ps2x::iop::detail
+@@ -731,9 +780,13 @@ namespace ps2x::iop::detail
  
              if (!read || !memory.writeRam(destination, bytes.data(), bytes.size()))
              {
@@ -219,7 +327,7 @@ index 509fd07..79e64b1 100644
  
      std::string CodeGenerator::translateVU_VRNEXT(const Instruction &inst)
 diff --git a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
-index 1d95b1f..fae7dbe 100644
+index 1d95b1f..c11f856 100644
 --- a/ps2xRuntime/CMakeLists.txt
 +++ b/ps2xRuntime/CMakeLists.txt
 @@ -384,6 +384,8 @@ add_library(ps2_runtime STATIC
@@ -231,15 +339,16 @@ index 1d95b1f..fae7dbe 100644
      src/lib/ps2_iop_host.cpp
      src/lib/ps2_memory.cpp
      src/lib/ps2_ipu.cpp
-@@ -391,6 +393,7 @@ add_library(ps2_runtime STATIC
+@@ -391,6 +393,8 @@ add_library(ps2_runtime STATIC
      src/lib/ps2_rom_device.cpp
      src/lib/ps2_vfs.cpp
      src/lib/ps2_runtime.cpp
 +    src/lib/pmw2_achievements.cpp
++    src/lib/pmw2_overlay.cpp
      src/lib/ps2_vif1_interpreter.cpp
      src/lib/vu/ps2_vu1_core.cpp
      src/lib/vu/ps2_vu1_upper.cpp
-@@ -508,6 +511,16 @@ target_include_directories(ps2_runtime PUBLIC
+@@ -508,6 +512,16 @@ target_include_directories(ps2_runtime PUBLIC
      ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/Kernel
  )
  
@@ -256,7 +365,7 @@ index 1d95b1f..fae7dbe 100644
  target_link_libraries(ps2_runtime PUBLIC ps2_host_backend ffmpeg ps2_iop)
  target_link_libraries(ps2EntryRunner
      PRIVATE
-@@ -577,6 +590,8 @@ endif()
+@@ -577,6 +591,8 @@ endif()
  # Work around WinAPI vs raylib symbol clash for CloseWindow on x64
  if(MSVC)
      target_link_options(ps2EntryRunner PRIVATE "/FORCE:MULTIPLE")
@@ -2684,7 +2793,7 @@ index e2df2b5..26d721d 100644
          }
          setReturnS32(ctx, 0);
 diff --git a/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp b/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
-index 07fcd29..0b27d31 100644
+index 07fcd29..d560943 100644
 --- a/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
 +++ b/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
 @@ -213,6 +213,30 @@ namespace ps2_syscalls
@@ -2727,13 +2836,53 @@ index 07fcd29..0b27d31 100644
          {
              // EE-side servers and HLE routes need a descriptor in guest RAM.
              // With an emulated IOP, only publish it after the IRX has actually
-@@ -412,6 +436,24 @@ namespace ps2_syscalls
+@@ -412,6 +436,72 @@ namespace ps2_syscalls
              }
          }
  
 +        if (sidHint == 0x80000006u)
 +        {
 +            // Emulated ROM LOADFILE server (used by _lf_bind / sceSifStopModule / sceSifUnloadModule / sceSifSearchModuleByName)
++            int32_t rpcRet = 0;
++            int32_t modResult = 0;
++            if ((rpcNum == 7u || rpcNum == 8u) && runtime && sendBuf != 0u)
++            {
++                if (const uint8_t *sendPtr = getConstMemPtr(rdram, sendBuf))
++                {
++                    int32_t moduleId = 0;
++                    std::memcpy(&moduleId, sendPtr, sizeof(moduleId));
++                    if (moduleId > 0)
++                    {
++                        const bool stoppedByEmulator = runtime->stopIopModule(moduleId, &modResult);
++                        uint32_t refsLeft = 0u;
++                        const bool knownModule = trackSifModuleStop(moduleId, &refsLeft);
++                        if (rpcNum == 8u)
++                        {
++                            std::lock_guard<std::mutex> lock(g_sif_module_mutex);
++                            auto it = g_sif_modules_by_id.find(moduleId);
++                            if (it != g_sif_modules_by_id.end())
++                            {
++                                it->second.loaded = false;
++                                it->second.refCount = 0u;
++                            }
++                        }
++                        if (stoppedByEmulator || knownModule)
++                        {
++                            std::string modulePath;
++                            {
++                                std::lock_guard<std::mutex> lock(g_sif_module_mutex);
++                                auto it = g_sif_modules_by_id.find(moduleId);
++                                if (it != g_sif_modules_by_id.end())
++                                {
++                                    modulePath = it->second.path;
++                                }
++                            }
++                            logSifModuleAction(rpcNum == 7u ? "loadfile-stop" : "loadfile-unload",
++                                               moduleId, modulePath, refsLeft);
++                        }
++                    }
++                }
++            }
 +            if (receiveBufferRegisters != 0u && receiveSizeRegisters > 0u)
 +            {
 +                if (uint8_t *recvPtr = getMemPtr(rdram, receiveBufferRegisters))
@@ -2741,7 +2890,15 @@ index 07fcd29..0b27d31 100644
 +                    std::memset(recvPtr, 0, receiveSizeRegisters);
 +                    if (rpcNum == 0xFFu && receiveSizeRegisters >= 4u)
 +                    {
-+                        recvPtr[0] = '0'; recvPtr[1] = '1'; recvPtr[2] = '0'; recvPtr[3] = '0';
++                        recvPtr[0] = '0'; recvPtr[1] = '2'; recvPtr[2] = '0'; recvPtr[3] = '0';
++                    }
++                    else if ((rpcNum == 7u || rpcNum == 8u) && receiveSizeRegisters >= 4u)
++                    {
++                        std::memcpy(recvPtr, &rpcRet, sizeof(rpcRet));
++                        if (receiveSizeRegisters >= 8u)
++                        {
++                            std::memcpy(recvPtr + 4u, &modResult, sizeof(modResult));
++                        }
 +                    }
 +                }
 +            }

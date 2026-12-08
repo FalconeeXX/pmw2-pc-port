@@ -57,12 +57,17 @@ git -C (Join-Path $root "PS2Recomp") diff -- . ":(exclude)ps2xRuntime/src/runner
 
 $extraFiles = @(
     "ps2xRuntime\include\pmw2_achievements.h",
+    "ps2xRuntime\include\pmw2_graphics_config.h",
     "ps2xRuntime\include\pmw2_logger.h",
     "ps2xRuntime\include\pmw2_modding.h",
+    "ps2xRuntime\include\pmw2_overlay.h",
     "ps2xRuntime\include\pmw2_perf_tap.h",
     "ps2xRuntime\include\runtime\gs\gs_gl_backend.h",
+    "ps2xRuntime\include\runtime\gs\pmw2_hd_textures.h",
     "ps2xRuntime\src\lib\pmw2_achievements.cpp",
+    "ps2xRuntime\src\lib\pmw2_overlay.cpp",
     "ps2xRuntime\src\lib\gs\gs_gl_backend.cpp",
+    "ps2xRuntime\src\lib\gs\pmw2_hd_textures.cpp",
     "ps2xRuntime\src\lib\vu\ps2_vu1_jit.h"
 )
 foreach ($ef in $extraFiles) {

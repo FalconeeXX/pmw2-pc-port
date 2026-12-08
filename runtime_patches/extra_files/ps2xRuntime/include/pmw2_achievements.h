@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 namespace pmw2_achievements
 {
@@ -16,4 +17,6 @@ namespace pmw2_achievements
     void onCheatOrMod(const char *reason);
 
     bool isConnected();
+    bool isCasualMode();
+    std::string currentPresence();
 }
