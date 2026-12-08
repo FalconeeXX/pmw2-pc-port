@@ -43,7 +43,7 @@ if (-not (Test-Path (Join-Path $repoDir ".git"))) {
 Copy-Item (Join-Path $root "README_GITHUB.md") (Join-Path $repoDir "README.md") -Force
 Copy-Item (Join-Path $root "MODDING_GUIDE.md") (Join-Path $repoDir "MODDING_GUIDE.md") -Force
 Copy-Item (Join-Path $root ".gitignore") (Join-Path $repoDir ".gitignore") -Force
-Copy-Item (Join-Path $root "pmw2_config.ini") (Join-Path $repoDir "pmw2_config.ini") -Force
+Copy-Item (Join-Path $root "pmw2_config_public.ini") (Join-Path $repoDir "pmw2_config.ini") -Force
 Copy-Item (Join-Path $root "pmw2_config.toml") (Join-Path $repoDir "pmw2_config.toml") -Force
 Copy-Item (Join-Path $root "recomplauncher.json") (Join-Path $repoDir "recomplauncher.json") -Force
 New-Item -ItemType Directory -Path (Join-Path $repoDir "achievements") -Force | Out-Null
@@ -100,7 +100,7 @@ $runtimeDlls = @(
 Copy-Item (Join-Path $root "PMW2_Launcher.exe") $relDir
 Copy-Item (Join-Path $runnerDir "ps2EntryRunner.exe") $relDir
 foreach ($dll in $runtimeDlls) { Copy-Item (Join-Path $runnerDir $dll) $relDir }
-Copy-Item (Join-Path $root "pmw2_config.ini") $relDir
+Copy-Item (Join-Path $root "pmw2_config_public.ini") (Join-Path $relDir "pmw2_config.ini") -Force
 Copy-Item (Join-Path $root "recomplauncher.json") $relDir
 New-Item -ItemType Directory -Path (Join-Path $relDir "achievements") -Force | Out-Null
 Copy-Item (Join-Path $root "achievements\pmw2_achievements.json") (Join-Path $relDir "achievements\pmw2_achievements.json") -Force

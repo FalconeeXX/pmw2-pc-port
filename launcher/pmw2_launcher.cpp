@@ -127,11 +127,11 @@ struct LauncherConfig
     bool showFps = true;
     bool skipIntro = false;
     bool enableMods = true;
-    bool enableHdTextures = true;
+    bool enableHdTextures = false;
     bool dumpHdTextures = false;
-    int anisotropicFiltering = 16;
-    bool fxaa = true;
-    bool bloom = true;
+    int anisotropicFiltering = 1;
+    bool fxaa = false;
+    bool bloom = false;
     float fovScale = 1.0f;
 };
 

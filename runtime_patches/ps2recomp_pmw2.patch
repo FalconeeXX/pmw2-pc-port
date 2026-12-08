@@ -650,6 +650,24 @@ index 09f3d9c..c8d27e5 100644
      bool tryProcessScratchpadDma(uint32_t channelBase, uint32_t chcr);
      bool tryStartIpuDma(uint32_t channelBase, uint32_t chcr);
      void serviceIpuDma();
+diff --git a/ps2xRuntime/include/runtime/ps2_pad.h b/ps2xRuntime/include/runtime/ps2_pad.h
+index 7755fe6..39c281e 100644
+--- a/ps2xRuntime/include/runtime/ps2_pad.h
++++ b/ps2xRuntime/include/runtime/ps2_pad.h
+@@ -11,6 +11,13 @@ public:
+     ~PSPadBackend() = default;
+ 
+     bool readState(int port, int slot, uint8_t *data, size_t size);
++
++    // Native Windows XInput rumble (scaled by pmw2_gfx::config().enableRumble & rumbleStrength)
++    static void setRumble(int port, float smallMotor01, float largeMotor01);
++    static void stopAllRumble();
++
++    // Latest normalized right-stick axes (-1.0 .. +1.0) for smooth 360° camera hook
++    static void getLatestRightStick(int port, float &outRx, float &outRy);
+ };
+ 
+ #endif
 diff --git a/ps2xRuntime/include/runtime/ps2_vu1.h b/ps2xRuntime/include/runtime/ps2_vu1.h
 index 67c8184..e418081 100644
 --- a/ps2xRuntime/include/runtime/ps2_vu1.h
@@ -2697,10 +2715,17 @@ index 564d873..be49d41 100644
      }
  
 diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
-index b9551a3..28bbbd2 100644
+index b9551a3..09dc1bf 100644
 --- a/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
 +++ b/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
-@@ -661,6 +661,77 @@ namespace ps2_stubs
+@@ -1,5 +1,6 @@
+ #include "Common.h"
+ #include "Pad.h"
++#include "runtime/ps2_pad.h"
+ 
+ namespace ps2_stubs
+ {
+@@ -661,6 +662,77 @@ namespace ps2_stubs
              return;
          }
  
@@ -2778,6 +2803,54 @@ index b9551a3..28bbbd2 100644
          PS2_IF_AGRESSIVE_LOGS({
              if (g_padReadLogCount < 48)
              {
+@@ -712,8 +784,15 @@ namespace ps2_stubs
+ 
+     void scePadSetActDirect(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+-        (void)rdram;
+         (void)runtime;
++        const int port = static_cast<int>(getRegU32(ctx, 4));
++        const uint32_t actAddr = getRegU32(ctx, 6);
++        if (const uint8_t *act = getConstMemPtr(rdram, actAddr))
++        {
++            const float smallMotor = (act[0] != 0u) ? 1.0f : 0.0f;
++            const float largeMotor = static_cast<float>(act[1]) / 255.0f;
++            PSPadBackend::setRumble(port, smallMotor, largeMotor);
++        }
+         setReturnS32(ctx, 1);
+     }
+ 
+@@ -969,12 +1048,26 @@ namespace ps2_stubs
+ 
+     void sceVibSetActParam(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+-        (void)rdram;
+         (void)runtime;
+-        // No host rumble yet; accept the motor values so the game's actuator updates succeed.
+         const uint32_t index = getRegU32(ctx, 4);
+-        std::lock_guard<std::mutex> lock(g_padStateMutex);
+-        const bool open = index < kPad2SocketCount && g_pad2Sockets[index].open;
++        const uint32_t paramAddr = getRegU32(ctx, 5);
++        int port = 0;
++        bool open = false;
++        {
++            std::lock_guard<std::mutex> lock(g_padStateMutex);
++            open = index < kPad2SocketCount && g_pad2Sockets[index].open;
++            if (open)
++                port = g_pad2Sockets[index].port;
++        }
++        if (open)
++        {
++            if (const uint8_t *act = getConstMemPtr(rdram, paramAddr))
++            {
++                const float smallMotor = (act[0] != 0u) ? 1.0f : 0.0f;
++                const float largeMotor = static_cast<float>(act[1]) / 255.0f;
++                PSPadBackend::setRumble(port, smallMotor, largeMotor);
++            }
++        }
+         setReturnS32(ctx, open ? 1 : 0);
+     }
+ 
 diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/System.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/System.cpp
 index e2df2b5..26d721d 100644
 --- a/ps2xRuntime/src/lib/Kernel/Stubs/System.cpp
@@ -4228,17 +4301,70 @@ index 95f0c19..2abafc4 100644
          switch (timerOffset)
          {
 diff --git a/ps2xRuntime/src/lib/ps2_pad.cpp b/ps2xRuntime/src/lib/ps2_pad.cpp
-index 8590f14..783c3a6 100644
+index 8590f14..4f3f036 100644
 --- a/ps2xRuntime/src/lib/ps2_pad.cpp
 +++ b/ps2xRuntime/src/lib/ps2_pad.cpp
-@@ -1,5 +1,6 @@
+@@ -1,9 +1,59 @@
  #include "runtime/ps2_pad.h"
  #include "ps2_host_backend.h"
++#include "pmw2_graphics_config.h"
++#include <algorithm>
++#include <atomic>
++#include <cmath>
 +#include <cstdlib>
  #include <cstring>
++#include <iostream>
++
++#if defined(_WIN32)
++extern "C"
++{
++    __declspec(dllimport) void *__stdcall LoadLibraryA(const char *lpLibFileName);
++    __declspec(dllimport) void *__stdcall GetProcAddress(void *hModule, const char *lpProcName);
++}
++#endif
  
  namespace
-@@ -25,7 +26,7 @@ namespace
+ {
++    std::atomic<float> g_latestRx[4]{};
++    std::atomic<float> g_latestRy[4]{};
++
++#if defined(_WIN32)
++    struct XInputVibrationCompat
++    {
++        uint16_t wLeftMotorSpeed;
++        uint16_t wRightMotorSpeed;
++    };
++    using PfnXInputSetState = uint32_t(__stdcall *)(uint32_t, XInputVibrationCompat *);
++
++    PfnXInputSetState resolveXInputSetState()
++    {
++        static bool s_resolved = false;
++        static PfnXInputSetState s_fn = nullptr;
++        if (!s_resolved)
++        {
++            s_resolved = true;
++            const char *dlls[] = {"xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"};
++            for (const char *name : dlls)
++            {
++                void *mod = LoadLibraryA(name);
++                if (mod)
++                {
++                    s_fn = reinterpret_cast<PfnXInputSetState>(GetProcAddress(mod, "XInputSetState"));
++                    if (s_fn)
++                        break;
++                }
++            }
++        }
++        return s_fn;
++    }
++
++    uint16_t g_lastLeftMotor[4]{};
++    uint16_t g_lastRightMotor[4]{};
++#endif
+     constexpr uint8_t kPadAnalogMarker = 0x73;
+     constexpr uint8_t kPadStickCenter = 0x80;
+ 
+@@ -25,7 +75,7 @@ namespace
      constexpr uint16_t PAD_L2 = 0x0100u;
  }
  
@@ -4247,9 +4373,21 @@ index 8590f14..783c3a6 100644
  {
      if (!data || size < 32)
          return false;
-@@ -38,8 +39,9 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
+@@ -37,9 +87,21 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
+     data[3] = 0xFF;
      data[4] = data[5] = data[6] = data[7] = kPadStickCenter;
  
++    // Suppress game inputs while In-Game Settings Overlay (F1) is open
++    if (pmw2_gfx::config().overlayOpen.load(std::memory_order_acquire))
++    {
++        if (port >= 0 && port < 4)
++        {
++            g_latestRx[port].store(0.0f, std::memory_order_relaxed);
++            g_latestRy[port].store(0.0f, std::memory_order_relaxed);
++        }
++        return true;
++    }
++
      uint16_t btns = 0xFFFFu;
 -    constexpr int kGamepad = 0;
 -    const bool useGamepad = IsGamepadAvailable(kGamepad);
@@ -4259,7 +4397,7 @@ index 8590f14..783c3a6 100644
      auto clearBit = [&btns](uint16_t mask)
      { btns &= ~mask; };
  
-@@ -65,9 +67,11 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
+@@ -65,9 +127,11 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
              clearBit(PAD_L1);
          if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_TRIGGER_1))
              clearBit(PAD_R1);
@@ -4273,11 +4411,22 @@ index 8590f14..783c3a6 100644
              clearBit(PAD_R2);
          if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_MIDDLE_RIGHT))
              clearBit(PAD_START);
-@@ -87,16 +91,31 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
+@@ -86,17 +150,42 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
+         data[7] = static_cast<uint8_t>(128 + ly * 127);
          data[4] = static_cast<uint8_t>(128 + rx * 127);
          data[5] = static_cast<uint8_t>(128 + ry * 127);
++        if (port >= 0 && port < 4 && slot == 0)
++        {
++            g_latestRx[port].store(rx, std::memory_order_relaxed);
++            g_latestRy[port].store(ry, std::memory_order_relaxed);
++        }
      }
 -    else
++    else if (port >= 0 && port < 4 && slot == 0)
++    {
++        g_latestRx[port].store(0.0f, std::memory_order_relaxed);
++        g_latestRy[port].store(0.0f, std::memory_order_relaxed);
++    }
 +
 +    // Allow keyboard input simultaneously on Player 1 (port 0, slot 0)
 +    if (port == 0 && slot == 0)
@@ -4310,10 +4459,21 @@ index 8590f14..783c3a6 100644
          if (IsKeyDown(KEY_X) || IsKeyDown(KEY_SPACE))
              clearBit(PAD_CROSS);
          if (IsKeyDown(KEY_C) || IsKeyDown(KEY_ESCAPE))
-@@ -117,6 +136,61 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
+@@ -117,9 +206,141 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
              clearBit(PAD_START);
          if (IsKeyDown(KEY_TAB))
              clearBit(PAD_SELECT);
++
++        // Keyboard 360° camera keys (J/L yaw, I/K pitch) when right stick is idle
++        const float kbRx = static_cast<float>(IsKeyDown(KEY_L) ? 1 : 0) - static_cast<float>(IsKeyDown(KEY_J) ? 1 : 0);
++        const float kbRy = static_cast<float>(IsKeyDown(KEY_K) ? 1 : 0) - static_cast<float>(IsKeyDown(KEY_I) ? 1 : 0);
++        if (kbRx != 0.0f || kbRy != 0.0f)
++        {
++            g_latestRx[0].store(kbRx, std::memory_order_relaxed);
++            g_latestRy[0].store(kbRy, std::memory_order_relaxed);
++            data[4] = static_cast<uint8_t>(128 + static_cast<int>(kbRx * 115.0f));
++            data[5] = static_cast<uint8_t>(128 + static_cast<int>(kbRy * 115.0f));
++        }
 +
 +        // Automated smoke-test driver (only active when PMW2_AUTO_PLAY=1 or PMW2_AUTO_CONFIRM=1)
 +        static const bool s_autoConfirm = (std::getenv("PMW2_AUTO_CONFIRM") != nullptr);
@@ -4372,8 +4532,77 @@ index 8590f14..783c3a6 100644
      }
  
      data[2] = static_cast<uint8_t>(btns & 0xFF);
+     data[3] = static_cast<uint8_t>(btns >> 8);
+     return true;
+ }
++
++void PSPadBackend::getLatestRightStick(int port, float &outRx, float &outRy)
++{
++    if (port < 0 || port >= 4)
++    {
++        outRx = 0.0f;
++        outRy = 0.0f;
++        return;
++    }
++    outRx = g_latestRx[port].load(std::memory_order_relaxed);
++    outRy = g_latestRy[port].load(std::memory_order_relaxed);
++}
++
++void PSPadBackend::setRumble(int port, float smallMotor01, float largeMotor01)
++{
++    if (port < 0 || port >= 4)
++        return;
++
++    const auto &cfg = pmw2_gfx::config();
++    const bool enabled = cfg.enableRumble.load(std::memory_order_relaxed) &&
++                         !cfg.overlayOpen.load(std::memory_order_relaxed);
++    const float strength = enabled ? std::clamp(cfg.rumbleStrength.load(std::memory_order_relaxed), 0.0f, 1.0f) : 0.0f;
++    const float s = std::clamp(smallMotor01, 0.0f, 1.0f) * strength;
++    const float l = std::clamp(largeMotor01, 0.0f, 1.0f) * strength;
++
++#if defined(_WIN32)
++    const uint16_t leftVal = static_cast<uint16_t>(l * 65535.0f);
++    const uint16_t rightVal = static_cast<uint16_t>(s * 65535.0f);
++    if (g_lastLeftMotor[port] == leftVal && g_lastRightMotor[port] == rightVal)
++        return;
++    g_lastLeftMotor[port] = leftVal;
++    g_lastRightMotor[port] = rightVal;
++
++    static bool s_loggedRumble = false;
++    if (!s_loggedRumble && (leftVal > 0 || rightVal > 0))
++    {
++        s_loggedRumble = true;
++        std::cout << "[PMW2][Rumble] XInput rumble active: port=" << port
++                  << " large=" << leftVal << " small=" << rightVal << std::endl;
++    }
++
++    if (auto fn = resolveXInputSetState())
++    {
++        XInputVibrationCompat vib{leftVal, rightVal};
++        fn(static_cast<uint32_t>(port), &vib);
++    }
++#else
++    (void)s;
++    (void)l;
++#endif
++}
++
++void PSPadBackend::stopAllRumble()
++{
++#if defined(_WIN32)
++    auto fn = resolveXInputSetState();
++    XInputVibrationCompat zero{0, 0};
++    for (int i = 0; i < 4; ++i)
++    {
++        g_lastLeftMotor[i] = 0;
++        g_lastRightMotor[i] = 0;
++        if (fn)
++            fn(static_cast<uint32_t>(i), &zero);
++    }
++#endif
++}
 diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
-index e60e0ba..3a24b9f 100644
+index e60e0ba..47ad5cc 100644
 --- a/ps2xRuntime/src/lib/ps2_runtime.cpp
 +++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
 @@ -6,6 +6,7 @@
@@ -4384,7 +4613,7 @@ index e60e0ba..3a24b9f 100644
  #include "runtime/ee_scheduler.h"
  #include "ThreadNaming.h"
  #include "Kernel/Stubs/Audio.h"
-@@ -15,6 +16,11 @@
+@@ -15,6 +16,12 @@
  #include "ps2_iop_host.h"
  #include "ps2_audio_stream.h"
  #include "ps2x/iop/iop_subsystem.h"
@@ -4392,11 +4621,12 @@ index e60e0ba..3a24b9f 100644
 +#include "pmw2_perf_tap.h"
 +#include "pmw2_achievements.h"
 +#include "pmw2_graphics_config.h"
++#include "pmw2_overlay.h"
 +#include "pmw2_modding.h"
  
  #include <iostream>
  #include <stdexcept>
-@@ -50,9 +56,113 @@ static constexpr uint32_t DEFAULT_FB_ADDR = (PS2_RAM_SIZE - DEFAULT_FB_SIZE - 0x
+@@ -50,9 +57,113 @@ static constexpr uint32_t DEFAULT_FB_ADDR = (PS2_RAM_SIZE - DEFAULT_FB_SIZE - 0x
  static constexpr int HOST_WINDOW_WIDTH = 960;
  static constexpr int HOST_WINDOW_HEIGHT = 544;
  #else
@@ -4512,7 +4742,7 @@ index e60e0ba..3a24b9f 100644
  struct ElfHeader
  {
      uint32_t magic;
-@@ -218,12 +328,7 @@ namespace
+@@ -218,12 +329,7 @@ namespace
  
      void copyVu0ContextToState(const R5900Context *ctx, VU1State &state)
      {
@@ -4526,7 +4756,7 @@ index e60e0ba..3a24b9f 100644
          for (uint32_t i = 0; i < 16u; ++i)
          {
              state.vi[i] = static_cast<int16_t>(ctx->vi[i]);
-@@ -233,16 +338,23 @@ namespace
+@@ -233,16 +339,23 @@ namespace
          state.q = ctx->vu0_q;
          state.p = ctx->vu0_p;
          state.i = ctx->vu0_i;
@@ -4553,7 +4783,7 @@ index e60e0ba..3a24b9f 100644
  
          state.vf[0][0] = 0.0f;
          state.vf[0][1] = 0.0f;
-@@ -253,10 +365,7 @@ namespace
+@@ -253,10 +366,7 @@ namespace
  
      void copyVu0StateToContext(const VU1State &state, R5900Context *ctx)
      {
@@ -4565,7 +4795,7 @@ index e60e0ba..3a24b9f 100644
          for (uint32_t i = 0; i < 16u; ++i)
          {
              ctx->vi[i] = static_cast<uint16_t>(state.vi[i]);
-@@ -505,13 +614,15 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+@@ -505,13 +615,15 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
      }
  
      PS2_IF_AGRESSIVE_LOGS({
@@ -4587,7 +4817,7 @@ index e60e0ba..3a24b9f 100644
          {
              std::cout << "[frame:upload] idx=" << s_uploadDebugCount
                        << " tick=" << currentTick
-@@ -749,6 +860,13 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -749,6 +861,13 @@ bool PS2Runtime::syncCoreSubsystems()
      }
  
      m_gs.init(gsVram, static_cast<uint32_t>(PS2_GS_VRAM_SIZE), &m_memory.gs());
@@ -4601,7 +4831,7 @@ index e60e0ba..3a24b9f 100644
      m_gifArbiter.setProcessPacketFn([this](const uint8_t *data, uint32_t size)
                                      { m_gs.processGIFPacket(data, size); });
      m_memory.setGifArbiter(&m_gifArbiter);
-@@ -807,6 +925,19 @@ bool PS2Runtime::initialize(const char *title)
+@@ -807,6 +926,19 @@ bool PS2Runtime::initialize(const char *title)
              return false;
          }
  
@@ -4621,7 +4851,7 @@ index e60e0ba..3a24b9f 100644
          if (!syncCoreSubsystems())
          {
              std::cerr << "Failed to bind runtime core subsystems" << std::endl;
-@@ -815,12 +946,46 @@ bool PS2Runtime::initialize(const char *title)
+@@ -815,12 +947,50 @@ bool PS2Runtime::initialize(const char *title)
  #if defined(PLATFORM_VITA)
          InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title); // raylib vita does not support audio
  #else
@@ -4658,6 +4888,10 @@ index e60e0ba..3a24b9f 100644
          InitAudioDevice();
 -        m_audioBackend.setAudioReady(IsAudioDeviceReady());
 +        const bool audioReady = IsAudioDeviceReady();
++        if (audioReady)
++        {
++            SetMasterVolume(pmw2_gfx::config().audioVolume.load(std::memory_order_relaxed));
++        }
 +        std::cout << "[PMW2] AudioDevice ready=" << (audioReady ? 1 : 0) << std::endl;
 +        m_audioBackend.setAudioReady(audioReady);
  #endif
@@ -4672,7 +4906,7 @@ index e60e0ba..3a24b9f 100644
          if (m_debugUiInitCallback)
          {
              m_debugUiInitCallback(*this, m_debugUiUserData);
-@@ -1148,6 +1313,36 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
+@@ -1148,6 +1318,36 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
          paths.cdRoot = paths.elfDirectory;
          paths.mcRoot = paths.elfDirectory / "mc0";
      }
@@ -4709,7 +4943,7 @@ index e60e0ba..3a24b9f 100644
  
      setIoPaths(paths);
  }
-@@ -1526,7 +1721,6 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
+@@ -1526,7 +1726,6 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
          return;
      }
  
@@ -4717,7 +4951,7 @@ index e60e0ba..3a24b9f 100644
      copyVu0ContextToState(ctx, m_vu0.state());
      m_vu0.execute(vu0Code, PS2_VU0_CODE_SIZE,
                    vu0Data, PS2_VU0_DATA_SIZE,
-@@ -2463,17 +2657,144 @@ void PS2Runtime::run()
+@@ -2463,17 +2662,144 @@ void PS2Runtime::run()
  
      RUNTIME_LOG("Starting execution at address 0x" << std::hex << m_cpuContext.pc << std::dec);
  
@@ -4864,7 +5098,7 @@ index e60e0ba..3a24b9f 100644
          if (!asyncSetting || asyncSetting[0] != '0')
          {
              auto backend = std::make_unique<GSCpuBackend>();
-@@ -2522,14 +2843,32 @@ void PS2Runtime::run()
+@@ -2522,14 +2848,32 @@ void PS2Runtime::run()
                  const uint32_t dbgGp = m_debugGp.load(std::memory_order_relaxed);
                  const auto eeSnapshot = m_eeScheduler->snapshot();
  
@@ -4897,7 +5131,7 @@ index e60e0ba..3a24b9f 100644
                                                 << " activeThreads=" << eeSnapshot.threads.size()
                                                 << " dma=" << curDma
                                                 << " gif=" << curGif
-@@ -2541,7 +2880,95 @@ void PS2Runtime::run()
+@@ -2541,7 +2885,95 @@ void PS2Runtime::run()
          });
          uint32_t presentWidth = FB_WIDTH;
          uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
@@ -4994,7 +5228,7 @@ index e60e0ba..3a24b9f 100644
  
          BeginDrawing();
          ClearBackground(BLACK);
-@@ -2549,20 +2976,128 @@ void PS2Runtime::run()
+@@ -2549,20 +2981,136 @@ void PS2Runtime::run()
          const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
          const float screenWidth = static_cast<float>(GetScreenWidth());
          const float screenHeight = static_cast<float>(GetScreenHeight());
@@ -5059,11 +5293,10 @@ index e60e0ba..3a24b9f 100644
 +        }
 +        rlDrawRenderBatchActive();
 +        rlEnableColorBlend();
-+        if (cfg.showFps)
++        static auto s_hudLastTime = std::chrono::steady_clock::now();
++        static uint64_t s_hudLastVsync = m_memory.gs().vsyncTick.load(std::memory_order_relaxed);
++        static double s_hudGuestHz = 50.0;
 +        {
-+            static auto s_hudLastTime = std::chrono::steady_clock::now();
-+            static uint64_t s_hudLastVsync = m_memory.gs().vsyncTick.load(std::memory_order_relaxed);
-+            static double s_hudGuestHz = 50.0;
 +            const auto hudNow = std::chrono::steady_clock::now();
 +            const double hudElapsed = std::chrono::duration<double>(hudNow - s_hudLastTime).count();
 +            if (hudElapsed >= 0.5)
@@ -5073,6 +5306,15 @@ index e60e0ba..3a24b9f 100644
 +                s_hudLastVsync = curVsync;
 +                s_hudLastTime = hudNow;
 +            }
++        }
++        static bool s_appliedBilinear = cfg.bilinearFilter;
++        if (cfg.bilinearFilter != s_appliedBilinear)
++        {
++            s_appliedBilinear = cfg.bilinearFilter;
++            SetTextureFilter(frameTex, cfg.bilinearFilter ? TEXTURE_FILTER_BILINEAR : TEXTURE_FILTER_POINT);
++        }
++        if (cfg.showFps)
++        {
 +            const int gameFps = static_cast<int>(s_hudGuestHz + 0.5);
 +            const Color hudCol = (gameFps >= 47) ? Color{120, 255, 120, 255}
 +                               : (gameFps >= 36) ? Color{255, 220, 40, 255}
@@ -5133,10 +5375,11 @@ index e60e0ba..3a24b9f 100644
          EndDrawing();
  
          if (WindowShouldClose())
-@@ -2579,11 +3114,15 @@ void PS2Runtime::run()
+@@ -2579,11 +3127,16 @@ void PS2Runtime::run()
          gameThread.join();
      }
  
++    PSPadBackend::stopAllRumble();
 +    pmw2_achievements::shutdown();
 +
      if (m_debugUiInitialized && m_debugUiShutdownCallback)
@@ -7643,15 +7886,17 @@ index 6974254..c115218 100644
  
      // Upper opcode decoding (bits 5:0 of upper word)
 diff --git a/ps2xRuntime/src/main.cpp b/ps2xRuntime/src/main.cpp
-index 563bcbd..7ff809c 100644
+index 563bcbd..77e7eec 100644
 --- a/ps2xRuntime/src/main.cpp
 +++ b/ps2xRuntime/src/main.cpp
-@@ -1,5 +1,69 @@
+@@ -1,5 +1,170 @@
  #include "ps2_runtime.h"
  #include "games_database.h"
 +#include "game_overrides.h"
 +#include "pmw2_logger.h"
 +#include "pmw2_graphics_config.h"
++#include "runtime/ps2_pad.h"
++#include <chrono>
 +#include <cmath>
 +#include <cstring>
 +
@@ -7685,7 +7930,106 @@ index 563bcbd..7ff809c 100644
 +                    std::cout << "[PMW2][Widescreen] PacSetRenderCamera hook active: gp=0x" << std::hex << gp
 +                              << " flagAddr=0x" << wsAddr << std::dec << " native16:9=" << wantWs << std::endl;
 +                }
++
++                // Bridge PMW2's native DualShock 2 vibration struct (0x3FF228 + 0x30/0x34 motor1, +0x38/0x3C motor2)
++                // directly to Windows XInput rumble so Butt-Bounce, Ate Ghost, Damage, and Rev-Roll vibrate live!
++                constexpr uint32_t kPad0Base = 0x003FF228u;
++                const uint8_t m1Val = rdram[kPad0Base + 0x30u];
++                int32_t m1Timer = 0;
++                std::memcpy(&m1Timer, rdram + kPad0Base + 0x34u, sizeof(m1Timer));
++                const uint8_t m2Val = rdram[kPad0Base + 0x38u];
++                int32_t m2Timer = 0;
++                std::memcpy(&m2Timer, rdram + kPad0Base + 0x3Cu, sizeof(m2Timer));
++                const float small01 = (m1Timer > 0 && m1Val > 0u) ? 1.0f : 0.0f;
++                const float large01 = (m2Timer > 0 && m2Val > 0u) ? (static_cast<float>(m2Val) / 255.0f) : 0.0f;
++                PSPadBackend::setRumble(0, small01, large01);
++
 +                s_origPacSetRenderCamera(rdram, ctx, rt);
++            });
++        }
++
++        // Note: Milestone 2 360° Right-Stick Camera hook is gated behind rightStickCamera (default OFF on public Recomp build)
++        static PS2Runtime::RecompiledFunction s_origCrashCamUpdate = nullptr;
++        s_origCrashCamUpdate = runtime.lookupFunction(0x0013C188u);
++        if (s_origCrashCamUpdate)
++        {
++            runtime.registerFunction(0x0013C188u, [](uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
++            {
++                s_origCrashCamUpdate(rdram, ctx, rt);
++
++                const auto &cfg = pmw2_gfx::config();
++                if (!cfg.rightStickCamera.load(std::memory_order_relaxed) ||
++                    cfg.overlayOpen.load(std::memory_order_acquire))
++                {
++                    return;
++                }
++
++                static auto s_lastCamTime = std::chrono::steady_clock::now();
++                const auto now = std::chrono::steady_clock::now();
++                const float dt = std::clamp(std::chrono::duration<float>(now - s_lastCamTime).count(), 0.001f, 0.05f);
++                s_lastCamTime = now;
++
++                float rx = 0.0f, ry = 0.0f;
++                PSPadBackend::getLatestRightStick(0, rx, ry);
++
++                static bool s_loggedCam = false;
++                if (!s_loggedCam)
++                {
++                    s_loggedCam = true;
++                    float px = 0.0f, py = 0.0f, pz = 0.0f, yaw = 0.0f;
++                    std::memcpy(&px, rdram + 0x00350700u, 4);
++                    std::memcpy(&py, rdram + 0x00350704u, 4);
++                    std::memcpy(&pz, rdram + 0x00350708u, 4);
++                    std::memcpy(&yaw, rdram + 0x00605C64u, 4);
++                    std::cout << "[PMW2][Camera] CrashCamUpdate 360 hook active: pos=(" << px << "," << py << "," << pz
++                              << ") yaw=" << yaw << std::endl;
++                }
++
++                constexpr float kDeadzone = 0.16f;
++                if (std::fabs(rx) < kDeadzone) rx = 0.0f;
++                if (std::fabs(ry) < kDeadzone) ry = 0.0f;
++                if (rx == 0.0f && ry == 0.0f)
++                    return;
++
++                const float sens = std::clamp(cfg.cameraSensitivity.load(std::memory_order_relaxed), 0.25f, 2.50f);
++                const float invX = cfg.cameraInvertX.load(std::memory_order_relaxed) ? -1.0f : 1.0f;
++                const float invY = cfg.cameraInvertY.load(std::memory_order_relaxed) ? -1.0f : 1.0f;
++
++                // Read smoothed camera pos (0x605C40), offset-from-target (0x605C50), and smoothed yaw (0x605C64)
++                float camPos[3]{}, camOff[3]{}, camYaw = 0.0f;
++                std::memcpy(camPos, rdram + 0x00605C40u, 12);
++                std::memcpy(camOff, rdram + 0x00605C50u, 12);
++                std::memcpy(&camYaw, rdram + 0x00605C64u, 4);
++
++                const float distSq = camOff[0] * camOff[0] + camOff[1] * camOff[1] + camOff[2] * camOff[2];
++                if (!std::isfinite(distSq) || distSq < 25.0f || distSq > 25000000.0f)
++                    return;
++
++                const float dYaw = rx * invX * sens * dt * 2.35f;
++                const float c = std::cos(dYaw);
++                const float s = std::sin(dYaw);
++                const float targetX = camPos[0] - camOff[0];
++                const float targetY = camPos[1] - camOff[1];
++                const float targetZ = camPos[2] - camOff[2];
++
++                const float newOffX = camOff[0] * c - camOff[2] * s;
++                const float newOffZ = camOff[0] * s + camOff[2] * c;
++                const float horizDist = std::sqrt(newOffX * newOffX + newOffZ * newOffZ);
++                const float maxY = std::max(80.0f, horizDist * 1.15f);
++                const float newOffY = std::clamp(camOff[1] + ry * invY * sens * dt * 160.0f, -20.0f, maxY);
++
++                const float newPos[3] = {targetX + newOffX, targetY + newOffY, targetZ + newOffZ};
++                const float newOff[3] = {newOffX, newOffY, newOffZ};
++                camYaw += dYaw;
++
++                std::memcpy(rdram + 0x00350700u, newPos, 12);
++                std::memcpy(rdram + 0x00605C40u, newPos, 12);
++                std::memcpy(rdram + 0x00605C50u, newOff, 12);
++                std::memcpy(rdram + 0x00605C64u, &camYaw, 4);
++
++                const uint32_t gp = static_cast<uint32_t>(_mm_extract_epi32(ctx->r[28], 0));
++                const uint32_t yawGpAddr = (gp + 0x88Cu) & 0x01FFFFFFu;
++                std::memcpy(rdram + yawGpAddr, &camYaw, 4);
 +            });
 +        }
 +
@@ -7716,7 +8060,7 @@ index 563bcbd..7ff809c 100644
  #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
  #include "ps2_debug_panel.h"
  #endif
-@@ -169,6 +233,15 @@ int main(int argc, char *argv[])
+@@ -169,6 +334,15 @@ int main(int argc, char *argv[])
  #if defined(__ANDROID__)
      redirectStdioToLogcat();
  #endif
@@ -7732,7 +8076,7 @@ index 563bcbd..7ff809c 100644
      setupTerminateLogger();
  
      try
-@@ -213,6 +286,9 @@ int main(int argc, char *argv[])
+@@ -213,6 +387,9 @@ int main(int argc, char *argv[])
                  static_cast<PS2DebugPanel *>(userData)->shutdown();
              },
              &debugPanel);

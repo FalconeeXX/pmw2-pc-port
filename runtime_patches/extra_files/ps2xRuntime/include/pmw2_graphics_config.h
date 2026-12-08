@@ -15,18 +15,18 @@ namespace pmw2_gfx
 {
     struct GraphicsConfig
     {
-        // HD Texture Pack pipeline
-        std::atomic<bool> enableHdTextures{true};
+        // HD Texture Pack pipeline (OFF by default on public/RecompLauncher builds; private build opt-in)
+        std::atomic<bool> enableHdTextures{false};
         std::atomic<bool> dumpHdTextures{false};
 
-        // OpenGL 3.3 filtering & post-processing
+        // OpenGL 3.3 filtering & post-processing (clean vanilla PS2 presentation by default)
         std::atomic<bool> bilinearFilter{true};
-        std::atomic<int> anisotropicFiltering{16}; // 1, 2, 4, 8, 16
-        std::atomic<bool> enableMipmaps{true};
-        std::atomic<bool> enableFxaa{true};
-        std::atomic<bool> enableBloom{true};
-        std::atomic<float> bloomIntensity{0.26f}; // 0.0 .. 1.0
-        std::atomic<float> vibrance{0.12f};       // 0.0 .. 0.6
+        std::atomic<int> anisotropicFiltering{1}; // 1, 2, 4, 8, 16
+        std::atomic<bool> enableMipmaps{false};
+        std::atomic<bool> enableFxaa{false};
+        std::atomic<bool> enableBloom{false};
+        std::atomic<float> bloomIntensity{0.0f}; // 0.0 .. 1.0
+        std::atomic<float> vibrance{0.0f};       // 0.0 .. 0.6
 
         // True 16:9 Hor+ Widescreen & FOV
         std::atomic<bool> trueWidescreen{true};
@@ -35,8 +35,8 @@ namespace pmw2_gfx
         // Audio
         std::atomic<float> audioVolume{1.0f}; // 0.0 .. 1.0
 
-        // Modern Controls & Feedback (Milestone 2)
-        std::atomic<bool> rightStickCamera{true};
+        // Modern Controls & Feedback (Milestone 2 — disabled until verified in private build)
+        std::atomic<bool> rightStickCamera{false};
         std::atomic<float> cameraSensitivity{1.0f}; // 0.25 .. 2.50
         std::atomic<bool> cameraInvertX{false};
         std::atomic<bool> cameraInvertY{false};

@@ -1380,7 +1380,9 @@ uint32_t GSGlBackend::getOrUploadTexture(const GSDrawState &state)
     }
 
     const bool useLinear = state.linearFilter || isHdReplacement;
-    const bool useMipmaps = useLinear && gfxCfg.enableMipmaps.load(std::memory_order_relaxed) &&
+    // Only generate mipmaps on genuine HD replacement textures; raw PS2 VRAM textures use sprite atlases
+    // and alpha cutouts where OpenGL trilinear mipmaps cause shimmering/flickering and GPU upload stalls.
+    const bool useMipmaps = isHdReplacement && gfxCfg.enableMipmaps.load(std::memory_order_relaxed) &&
                             g_gl.glGenerateMipmap != nullptr && (uploadW > 1u || uploadH > 1u);
     if (useMipmaps)
     {
@@ -1395,11 +1397,9 @@ uint32_t GSGlBackend::getOrUploadTexture(const GSDrawState &state)
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
     }
 
-    if (m_maxAnisotropy > 1.0f)
+    if (m_maxAnisotropy > 1.0f && useMipmaps)
     {
-        const float reqAniso = useLinear
-                                   ? std::clamp(static_cast<float>(gfxCfg.anisotropicFiltering.load(std::memory_order_relaxed)), 1.0f, m_maxAnisotropy)
-                                   : 1.0f;
+        const float reqAniso = std::clamp(static_cast<float>(gfxCfg.anisotropicFiltering.load(std::memory_order_relaxed)), 1.0f, m_maxAnisotropy);
         glTexParameterf(GL_TEXTURE_2D, kGL_TEXTURE_MAX_ANISOTROPY_EXT, reqAniso);
     }
 
