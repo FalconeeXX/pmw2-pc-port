@@ -493,9 +493,9 @@ void refreshIsoStatus(HWND hwnd)
     if (g_app.cfg.isoPath.empty())
     {
         g_app.isoValid = false;
-        g_app.isoStatusState = 0;
+        g_app.isoStatusState = ready ? 1 : 0;
         SetDlgItemTextW(hwnd, ID_LBL_ISO_STATUS,
-            ready ? L"game_data found — select your PS2 PAL ISO for full CD audio."
+            ready ? L"game_data ready — full audio & gameplay enabled! (ISO optional)"
                   : L"Select your Pac-Man World 2 (Europe PAL, SCES_508.88) PS2 ISO.");
     }
     else
@@ -575,6 +575,10 @@ bool launchGameProcess(HWND hwnd)
     }
 
     CloseHandle(pi.hThread);
+    // Keep launcher process alive (hidden) until the game exits so RecompLauncher
+    // keeps the game session and RecompAchievements Named Pipe active.
+    ShowWindow(hwnd, SW_HIDE);
+    WaitForSingleObject(pi.hProcess, INFINITE);
     CloseHandle(pi.hProcess);
     return true;
 }

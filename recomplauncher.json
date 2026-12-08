@@ -21,8 +21,8 @@
     }
   ],
   "start": {
-    "program": ["ps2EntryRunner.exe"],
-    "args": ["game_data/SCES_508.88"]
+    "program": ["PMW2_Launcher.exe"],
+    "args": []
   },
   "config": [
     {
