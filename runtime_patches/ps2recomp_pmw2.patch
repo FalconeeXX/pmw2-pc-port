@@ -1,4 +1,4 @@
-﻿diff --git a/ps2xIOP/src/emulator/core/iop_spu2.cpp b/ps2xIOP/src/emulator/core/iop_spu2.cpp
+diff --git a/ps2xIOP/src/emulator/core/iop_spu2.cpp b/ps2xIOP/src/emulator/core/iop_spu2.cpp
 index 4d4feff..524fa38 100644
 --- a/ps2xIOP/src/emulator/core/iop_spu2.cpp
 +++ b/ps2xIOP/src/emulator/core/iop_spu2.cpp
@@ -608,10 +608,26 @@ index 2012083..953df03 100644
      void drain();
      bool empty() const { return m_queue.empty(); }
 diff --git a/ps2xRuntime/include/runtime/gs/ps2_gs_memory.h b/ps2xRuntime/include/runtime/gs/ps2_gs_memory.h
-index b27b099..6e21fcd 100644
+index b27b099..40ed13e 100644
 --- a/ps2xRuntime/include/runtime/gs/ps2_gs_memory.h
 +++ b/ps2xRuntime/include/runtime/gs/ps2_gs_memory.h
-@@ -608,6 +608,11 @@ namespace GSMem
+@@ -60,6 +60,15 @@ namespace GSMem
+ 		u32 y{ 0 };
+ 	};
+ 
++	// CSM1 reads palette entries in GS block order. Each group of 16
++	// spans eight columns and two rows within that block.
++	constexpr Extent2D ClutCsm1Coordinates(u32 entry)
++	{
++		const u32 x = (entry & 0x07u) | ((entry & 0x10u) >> 1u);
++		const u32 y = ((entry & 0x08u) >> 3u) | ((entry & 0xE0u) >> 4u);
++		return { x, y };
++	}
++
+ 	template<typename T, usz Width, usz Height>
+ 	using LookupTable = std::array<std::array<T, Width>, Height>;
+ 
+@@ -608,6 +617,11 @@ namespace GSMem
  
  	void WriteNull(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 value);
  
@@ -651,10 +667,10 @@ index 09f3d9c..c8d27e5 100644
      bool tryStartIpuDma(uint32_t channelBase, uint32_t chcr);
      void serviceIpuDma();
 diff --git a/ps2xRuntime/include/runtime/ps2_pad.h b/ps2xRuntime/include/runtime/ps2_pad.h
-index 7755fe6..39c281e 100644
+index 7755fe6..bb7b76c 100644
 --- a/ps2xRuntime/include/runtime/ps2_pad.h
 +++ b/ps2xRuntime/include/runtime/ps2_pad.h
-@@ -11,6 +11,13 @@ public:
+@@ -11,6 +11,16 @@ public:
      ~PSPadBackend() = default;
  
      bool readState(int port, int slot, uint8_t *data, size_t size);
@@ -665,6 +681,9 @@ index 7755fe6..39c281e 100644
 +
 +    // Latest normalized right-stick axes (-1.0 .. +1.0) for smooth 360° camera hook
 +    static void getLatestRightStick(int port, float &outRx, float &outRy);
++
++    // Host mouse snapshot (called once per frame on the main Raylib thread)
++    static void updateHostMouse(float deltaX, float deltaY, bool leftBtn, bool rightBtn, bool middleBtn, bool lookActive);
  };
  
  #endif
@@ -3906,20 +3925,47 @@ index ec69e25..7d0b1a2 100644
      {
          return PixelStorageTraits<C32>::Read(PageTableC32, data, bp, bw, x, y);
 diff --git a/ps2xRuntime/src/lib/ps2_audio_stream.cpp b/ps2xRuntime/src/lib/ps2_audio_stream.cpp
-index 70af41d..00a660a 100644
+index 70af41d..c275439 100644
 --- a/ps2xRuntime/src/lib/ps2_audio_stream.cpp
 +++ b/ps2xRuntime/src/lib/ps2_audio_stream.cpp
-@@ -124,6 +124,9 @@ namespace
+@@ -68,8 +68,8 @@ size_t Spu2FrameRing::pop(int16_t *out, size_t frames)
+     double ratio = 1.0;
+     if (m_targetLatency != 0u)
+     {
+-        constexpr double kDeadBand = 0.1;
+-        constexpr double kMaxDeviation = 0.05;
++        constexpr double kDeadBand = 0.05;
++        constexpr double kMaxDeviation = 0.04;
+         const double deviation = (static_cast<double>(queued) - static_cast<double>(m_targetLatency)) /
+                                  static_cast<double>(m_targetLatency);
+         if (deviation > kDeadBand || deviation < -kDeadBand)
+@@ -114,16 +114,18 @@ size_t Spu2FrameRing::pop(int16_t *out, size_t frames)
+ namespace
+ {
+     constexpr unsigned int kSpu2SampleRate = 48000u;
+-    // 250 ms of headroom, 40 ms to (re)start, playback rate held around 100 ms of queue, and never more
+-    // than 200 ms behind the game. A 5% rate swing covers the few percent the IOP's emulated 48 kHz
+-    // drifts from the device (fast at the title, slow when the EE misses vblanks) without cutting audio.
+-    constexpr size_t kRingFrames = kSpu2SampleRate / 4u;
+-    constexpr size_t kPrebufferFrames = kSpu2SampleRate / 25u;
+-    constexpr size_t kTargetLatencyFrames = kSpu2SampleRate / 10u;
+-    constexpr size_t kMaxLatencyFrames = kSpu2SampleRate / 5u;
++    // 333 ms ring headroom, 33 ms prebuffer, adaptive target at 83 ms, hard cap at 166 ms.
++    // Smooth +/-4% rate tracking keeps both SPU2 music/SFX and .PSS movie PCM locked to the game clock.
++    constexpr size_t kRingFrames = kSpu2SampleRate / 3u;
++    constexpr size_t kPrebufferFrames = kSpu2SampleRate / 30u;
++    constexpr size_t kTargetLatencyFrames = kSpu2SampleRate / 12u;
++    constexpr size_t kMaxLatencyFrames = kSpu2SampleRate / 6u;
  
      // raylib audio callbacks carry no user pointer.
      std::atomic<Spu2FrameRing *> g_activeRing{nullptr};
 +    // Secondary lock-free ring for direct PCM streams (e.g. .PSS movie audio via BlockTrans)
-+    // mixed into the SPU2 48 kHz stream without doubling the output sample rate.
-+    Spu2FrameRing g_directPcmRing{kRingFrames, 0u, kMaxLatencyFrames, 0u};
++    // mixed into the SPU2 48 kHz stream with adaptive latency tracking so FMVs never desync.
++    Spu2FrameRing g_directPcmRing{kRingFrames, kPrebufferFrames / 2u, kMaxLatencyFrames, kTargetLatencyFrames};
  
  #if !defined(PLATFORM_VITA)
      void fillHostAudio(void *buffer, unsigned int frames)
-@@ -134,7 +137,24 @@ namespace
+@@ -134,7 +136,24 @@ namespace
              std::memset(buffer, 0, static_cast<size_t>(frames) * 2u * sizeof(int16_t));
              return;
          }
@@ -3945,7 +3991,7 @@ index 70af41d..00a660a 100644
      }
  #endif
  }
-@@ -161,6 +181,12 @@ uint64_t spu2AudioLatencyDroppedFrames()
+@@ -161,6 +180,12 @@ uint64_t spu2AudioLatencyDroppedFrames()
      return ring ? ring->latencyDroppedFrames() : 0u;
  }
  
@@ -3958,7 +4004,7 @@ index 70af41d..00a660a 100644
  struct Spu2AudioOutput::Impl
  {
      Spu2FrameRing ring{kRingFrames, kPrebufferFrames, kMaxLatencyFrames, kTargetLatencyFrames};
-@@ -181,12 +207,14 @@ struct Spu2AudioOutput::Impl
+@@ -181,12 +206,14 @@ struct Spu2AudioOutput::Impl
          stream = LoadAudioStream(kSpu2SampleRate, 16u, 2u);
          if (!IsAudioStreamValid(stream))
          {
@@ -3973,7 +4019,7 @@ index 70af41d..00a660a 100644
          started = true;
  #endif
      }
-@@ -277,13 +305,30 @@ namespace
+@@ -277,13 +304,30 @@ namespace
  
  void Spu2AudioOutput::submit(const int16_t *samples, size_t frames)
  {
@@ -4301,10 +4347,10 @@ index 95f0c19..2abafc4 100644
          switch (timerOffset)
          {
 diff --git a/ps2xRuntime/src/lib/ps2_pad.cpp b/ps2xRuntime/src/lib/ps2_pad.cpp
-index 8590f14..4f3f036 100644
+index 8590f14..0b6fd57 100644
 --- a/ps2xRuntime/src/lib/ps2_pad.cpp
 +++ b/ps2xRuntime/src/lib/ps2_pad.cpp
-@@ -1,9 +1,59 @@
+@@ -1,9 +1,65 @@
  #include "runtime/ps2_pad.h"
  #include "ps2_host_backend.h"
 +#include "pmw2_graphics_config.h"
@@ -4327,6 +4373,12 @@ index 8590f14..4f3f036 100644
  {
 +    std::atomic<float> g_latestRx[4]{};
 +    std::atomic<float> g_latestRy[4]{};
++    std::atomic<float> g_mouseLookX{0.0f};
++    std::atomic<float> g_mouseLookY{0.0f};
++    std::atomic<bool> g_mouseLeft{false};
++    std::atomic<bool> g_mouseRight{false};
++    std::atomic<bool> g_mouseMiddle{false};
++    std::atomic<bool> g_mouseLookActive{false};
 +
 +#if defined(_WIN32)
 +    struct XInputVibrationCompat
@@ -4364,7 +4416,7 @@ index 8590f14..4f3f036 100644
      constexpr uint8_t kPadAnalogMarker = 0x73;
      constexpr uint8_t kPadStickCenter = 0x80;
  
-@@ -25,7 +75,7 @@ namespace
+@@ -25,7 +81,7 @@ namespace
      constexpr uint16_t PAD_L2 = 0x0100u;
  }
  
@@ -4373,7 +4425,7 @@ index 8590f14..4f3f036 100644
  {
      if (!data || size < 32)
          return false;
-@@ -37,9 +87,21 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
+@@ -37,9 +93,21 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
      data[3] = 0xFF;
      data[4] = data[5] = data[6] = data[7] = kPadStickCenter;
  
@@ -4397,7 +4449,7 @@ index 8590f14..4f3f036 100644
      auto clearBit = [&btns](uint16_t mask)
      { btns &= ~mask; };
  
-@@ -65,9 +127,11 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
+@@ -65,9 +133,11 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
              clearBit(PAD_L1);
          if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_TRIGGER_1))
              clearBit(PAD_R1);
@@ -4411,7 +4463,7 @@ index 8590f14..4f3f036 100644
              clearBit(PAD_R2);
          if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_MIDDLE_RIGHT))
              clearBit(PAD_START);
-@@ -86,17 +150,42 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
+@@ -86,40 +156,249 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
          data[7] = static_cast<uint8_t>(128 + ly * 127);
          data[4] = static_cast<uint8_t>(128 + rx * 127);
          data[5] = static_cast<uint8_t>(128 + ry * 127);
@@ -4423,15 +4475,15 @@ index 8590f14..4f3f036 100644
      }
 -    else
 +    else if (port >= 0 && port < 4 && slot == 0)
-+    {
+     {
+-        if (IsKeyDown(KEY_UP) || IsKeyDown(KEY_W))
 +        g_latestRx[port].store(0.0f, std::memory_order_relaxed);
 +        g_latestRy[port].store(0.0f, std::memory_order_relaxed);
 +    }
 +
 +    // Allow keyboard input simultaneously on Player 1 (port 0, slot 0)
 +    if (port == 0 && slot == 0)
-     {
--        if (IsKeyDown(KEY_UP) || IsKeyDown(KEY_W))
++    {
 +        const bool up = IsKeyDown(KEY_UP) || IsKeyDown(KEY_W);
 +        const bool down = IsKeyDown(KEY_DOWN) || IsKeyDown(KEY_S);
 +        const bool left = IsKeyDown(KEY_LEFT) || IsKeyDown(KEY_A);
@@ -4447,6 +4499,7 @@ index 8590f14..4f3f036 100644
 -        if (IsKeyDown(KEY_RIGHT) || IsKeyDown(KEY_D))
 +        if (right)
              clearBit(PAD_RIGHT);
+-        if (IsKeyDown(KEY_X) || IsKeyDown(KEY_SPACE))
 +        if (up || down || left || right)
 +        {
 +            // Keep keyboard directions usable in games that require the left stick.
@@ -4456,10 +4509,31 @@ index 8590f14..4f3f036 100644
 +            data[6] = static_cast<uint8_t>(kPadStickCenter + x * amplitude);
 +            data[7] = static_cast<uint8_t>(kPadStickCenter + y * amplitude);
 +        }
-         if (IsKeyDown(KEY_X) || IsKeyDown(KEY_SPACE))
++        // Classic PC platformer controls (WASD/Arrows move, Space jump, Shift/LMB/F attack/rev-roll,
++        // Ctrl/C butt-bounce/back, Q/E camera L/R, Esc/Enter pause, Tab select)
++        if (IsKeyDown(KEY_SPACE) || IsKeyDown(KEY_X))
              clearBit(PAD_CROSS);
-         if (IsKeyDown(KEY_C) || IsKeyDown(KEY_ESCAPE))
-@@ -117,9 +206,141 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
+-        if (IsKeyDown(KEY_C) || IsKeyDown(KEY_ESCAPE))
++        if (IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_C) || IsKeyDown(KEY_BACKSPACE))
+             clearBit(PAD_CIRCLE);
+-        if (IsKeyDown(KEY_Z) || IsKeyDown(KEY_KP_0))
++        if (IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_F) || IsKeyDown(KEY_Z) || IsKeyDown(KEY_KP_0))
+             clearBit(PAD_SQUARE);
+-        if (IsKeyDown(KEY_V) || IsKeyDown(KEY_KP_1))
++        if (IsKeyDown(KEY_R) || IsKeyDown(KEY_V) || IsKeyDown(KEY_KP_1))
+             clearBit(PAD_TRIANGLE);
+         if (IsKeyDown(KEY_Q))
+             clearBit(PAD_L1);
+         if (IsKeyDown(KEY_E))
+             clearBit(PAD_R1);
+-        if (IsKeyDown(KEY_LEFT_SHIFT))
++        if (IsKeyDown(KEY_LEFT_ALT) || IsKeyDown(KEY_ONE))
+             clearBit(PAD_L2);
+-        if (IsKeyDown(KEY_RIGHT_SHIFT))
++        if (IsKeyDown(KEY_RIGHT_SHIFT) || IsKeyDown(KEY_TWO))
+             clearBit(PAD_R2);
+-        if (IsKeyDown(KEY_ENTER))
++        if (IsKeyDown(KEY_ESCAPE) || IsKeyDown(KEY_ENTER))
              clearBit(PAD_START);
          if (IsKeyDown(KEY_TAB))
              clearBit(PAD_SELECT);
@@ -4473,6 +4547,27 @@ index 8590f14..4f3f036 100644
 +            g_latestRy[0].store(kbRy, std::memory_order_relaxed);
 +            data[4] = static_cast<uint8_t>(128 + static_cast<int>(kbRx * 115.0f));
 +            data[5] = static_cast<uint8_t>(128 + static_cast<int>(kbRy * 115.0f));
++        }
++
++        // Mouse controls: Left-Click = Rev-Roll/Action (Square), Middle-Click = Center Camera (L1),
++        // Right-Click Drag or F8 Mouse-Look Lock = smooth camera rotation on Right Stick (data[4]/data[5]).
++        if (g_mouseLeft.load(std::memory_order_relaxed))
++            clearBit(PAD_SQUARE);
++        if (g_mouseMiddle.load(std::memory_order_relaxed))
++            clearBit(PAD_L1);
++        if (g_mouseLookActive.load(std::memory_order_relaxed))
++        {
++            const float mx = g_mouseLookX.load(std::memory_order_relaxed);
++            const float my = g_mouseLookY.load(std::memory_order_relaxed);
++            if (std::fabs(mx) > 0.02f || std::fabs(my) > 0.02f)
++            {
++                const float cx = std::clamp(mx, -1.0f, 1.0f);
++                const float cy = std::clamp(my, -1.0f, 1.0f);
++                g_latestRx[0].store(cx, std::memory_order_relaxed);
++                g_latestRy[0].store(cy, std::memory_order_relaxed);
++                data[4] = static_cast<uint8_t>(std::clamp(128 + static_cast<int>(cx * 127.0f), 0, 255));
++                data[5] = static_cast<uint8_t>(std::clamp(128 + static_cast<int>(cy * 127.0f), 0, 255));
++            }
 +        }
 +
 +        // Automated smoke-test driver (only active when PMW2_AUTO_PLAY=1 or PMW2_AUTO_CONFIRM=1)
@@ -4548,6 +4643,35 @@ index 8590f14..4f3f036 100644
 +    outRy = g_latestRy[port].load(std::memory_order_relaxed);
 +}
 +
++void PSPadBackend::updateHostMouse(float deltaX, float deltaY, bool leftBtn, bool rightBtn, bool middleBtn, bool lookActive)
++{
++    g_mouseLeft.store(leftBtn, std::memory_order_relaxed);
++    g_mouseRight.store(rightBtn, std::memory_order_relaxed);
++    g_mouseMiddle.store(middleBtn, std::memory_order_relaxed);
++    g_mouseLookActive.store(lookActive, std::memory_order_relaxed);
++
++    // Smoothly decay mouse velocity so camera feels responsive and never jitters between 50/60 Hz polls
++    const float prevX = g_mouseLookX.load(std::memory_order_relaxed);
++    const float prevY = g_mouseLookY.load(std::memory_order_relaxed);
++    const float sens = std::clamp(pmw2_gfx::config().cameraSensitivity.load(std::memory_order_relaxed), 0.25f, 2.50f);
++    const float targetX = lookActive ? std::clamp((deltaX / 6.0f) * sens, -1.0f, 1.0f) : 0.0f;
++    const float targetY = lookActive ? std::clamp((deltaY / 6.0f) * sens, -1.0f, 1.0f) : 0.0f;
++    const float smoothX = lookActive ? (prevX * 0.25f + targetX * 0.75f) : 0.0f;
++    const float smoothY = lookActive ? (prevY * 0.25f + targetY * 0.75f) : 0.0f;
++    g_mouseLookX.store(smoothX, std::memory_order_relaxed);
++    g_mouseLookY.store(smoothY, std::memory_order_relaxed);
++    if (lookActive)
++    {
++        g_latestRx[0].store(smoothX, std::memory_order_relaxed);
++        g_latestRy[0].store(smoothY, std::memory_order_relaxed);
++    }
++}
++
++extern "C" bool pmw2IsMouseLookActive()
++{
++    return g_mouseLookActive.load(std::memory_order_relaxed);
++}
++
 +void PSPadBackend::setRumble(int port, float smallMotor01, float largeMotor01)
 +{
 +    if (port < 0 || port >= 4)
@@ -4602,7 +4726,7 @@ index 8590f14..4f3f036 100644
 +#endif
 +}
 diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
-index e60e0ba..47ad5cc 100644
+index e60e0ba..f9cdbf1 100644
 --- a/ps2xRuntime/src/lib/ps2_runtime.cpp
 +++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
 @@ -6,6 +6,7 @@
@@ -5228,7 +5352,7 @@ index e60e0ba..47ad5cc 100644
  
          BeginDrawing();
          ClearBackground(BLACK);
-@@ -2549,20 +2981,136 @@ void PS2Runtime::run()
+@@ -2549,20 +2981,162 @@ void PS2Runtime::run()
          const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
          const float screenWidth = static_cast<float>(GetScreenWidth());
          const float screenHeight = static_cast<float>(GetScreenHeight());
@@ -5319,11 +5443,37 @@ index e60e0ba..47ad5cc 100644
 +            const Color hudCol = (gameFps >= 47) ? Color{120, 255, 120, 255}
 +                               : (gameFps >= 36) ? Color{255, 220, 40, 255}
 +                                                 : Color{255, 90, 90, 255};
-+            char hudBuf[160];
-+            std::snprintf(hudBuf, sizeof(hudBuf), "PMW2 Native PC | %dx%d | Game: %d/50 Hz | Display: %d FPS | F9:Aspect F10:HUD F11:Fullscreen",
++            char hudBuf[192];
++            std::snprintf(hudBuf, sizeof(hudBuf), "PMW2 Native PC | %dx%d | Game: %d/50 Hz | Display: %d FPS | F8:Mouse F9:Aspect F10:HUD F11:FS",
 +                          GetScreenWidth(), GetScreenHeight(), gameFps, GetFPS());
-+            DrawRectangle(8, 8, 780, 28, Color{0, 0, 0, 175});
++            DrawRectangle(8, 8, 820, 28, Color{0, 0, 0, 175});
 +            DrawText(hudBuf, 16, 14, 16, hudCol);
++        }
++        {
++            static bool s_mouseLocked = false;
++            if (IsKeyPressed(KEY_F8))
++            {
++                s_mouseLocked = !s_mouseLocked;
++                if (s_mouseLocked)
++                    DisableCursor();
++                else
++                    EnableCursor();
++            }
++            if (s_mouseLocked && (!IsWindowFocused() || pmw2_gfx::config().overlayOpen.load(std::memory_order_acquire)))
++            {
++                s_mouseLocked = false;
++                EnableCursor();
++            }
++            const bool rightDown = IsMouseButtonDown(MOUSE_BUTTON_RIGHT);
++            const bool lookActive = IsWindowFocused() && !pmw2_gfx::config().overlayOpen.load(std::memory_order_acquire) &&
++                                    (s_mouseLocked || rightDown);
++            const Vector2 md = GetMouseDelta();
++            PSPadBackend::updateHostMouse(
++                md.x, md.y,
++                IsWindowFocused() && IsMouseButtonDown(MOUSE_BUTTON_LEFT),
++                rightDown,
++                IsWindowFocused() && IsMouseButtonDown(MOUSE_BUTTON_MIDDLE),
++                lookActive);
 +        }
          if (m_debugUiInitialized && m_debugUiDrawCallback)
          {
@@ -5375,7 +5525,7 @@ index e60e0ba..47ad5cc 100644
          EndDrawing();
  
          if (WindowShouldClose())
-@@ -2579,11 +3127,16 @@ void PS2Runtime::run()
+@@ -2579,11 +3153,16 @@ void PS2Runtime::run()
          gameThread.join();
      }
  
@@ -7886,10 +8036,10 @@ index 6974254..c115218 100644
  
      // Upper opcode decoding (bits 5:0 of upper word)
 diff --git a/ps2xRuntime/src/main.cpp b/ps2xRuntime/src/main.cpp
-index 563bcbd..77e7eec 100644
+index 563bcbd..4d85e39 100644
 --- a/ps2xRuntime/src/main.cpp
 +++ b/ps2xRuntime/src/main.cpp
-@@ -1,5 +1,170 @@
+@@ -1,5 +1,173 @@
  #include "ps2_runtime.h"
  #include "games_database.h"
 +#include "game_overrides.h"
@@ -7899,6 +8049,8 @@ index 563bcbd..77e7eec 100644
 +#include <chrono>
 +#include <cmath>
 +#include <cstring>
++
++extern "C" bool pmw2IsMouseLookActive();
 +
 +PS2_REGISTER_GAME_OVERRIDE(
 +    "Pac-Man World 2 (PAL)",
@@ -7948,7 +8100,7 @@ index 563bcbd..77e7eec 100644
 +            });
 +        }
 +
-+        // Note: Milestone 2 360° Right-Stick Camera hook is gated behind rightStickCamera (default OFF on public Recomp build)
++        // 360° Camera hook: active for Right-Stick (when enabled) AND Mouse-Look (Right-Click drag or F8 lock)
 +        static PS2Runtime::RecompiledFunction s_origCrashCamUpdate = nullptr;
 +        s_origCrashCamUpdate = runtime.lookupFunction(0x0013C188u);
 +        if (s_origCrashCamUpdate)
@@ -7958,7 +8110,8 @@ index 563bcbd..77e7eec 100644
 +                s_origCrashCamUpdate(rdram, ctx, rt);
 +
 +                const auto &cfg = pmw2_gfx::config();
-+                if (!cfg.rightStickCamera.load(std::memory_order_relaxed) ||
++                const bool mouseLook = pmw2IsMouseLookActive();
++                if ((!cfg.rightStickCamera.load(std::memory_order_relaxed) && !mouseLook) ||
 +                    cfg.overlayOpen.load(std::memory_order_acquire))
 +                {
 +                    return;
@@ -7985,9 +8138,9 @@ index 563bcbd..77e7eec 100644
 +                              << ") yaw=" << yaw << std::endl;
 +                }
 +
-+                constexpr float kDeadzone = 0.16f;
-+                if (std::fabs(rx) < kDeadzone) rx = 0.0f;
-+                if (std::fabs(ry) < kDeadzone) ry = 0.0f;
++                const float deadzone = mouseLook ? 0.02f : 0.16f;
++                if (std::fabs(rx) < deadzone) rx = 0.0f;
++                if (std::fabs(ry) < deadzone) ry = 0.0f;
 +                if (rx == 0.0f && ry == 0.0f)
 +                    return;
 +
@@ -8060,7 +8213,7 @@ index 563bcbd..77e7eec 100644
  #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
  #include "ps2_debug_panel.h"
  #endif
-@@ -169,6 +334,15 @@ int main(int argc, char *argv[])
+@@ -169,6 +337,15 @@ int main(int argc, char *argv[])
  #if defined(__ANDROID__)
      redirectStdioToLogcat();
  #endif
@@ -8076,7 +8229,7 @@ index 563bcbd..77e7eec 100644
      setupTerminateLogger();
  
      try
-@@ -213,6 +387,9 @@ int main(int argc, char *argv[])
+@@ -213,6 +390,9 @@ int main(int argc, char *argv[])
                  static_cast<PS2DebugPanel *>(userData)->shutdown();
              },
              &debugPanel);

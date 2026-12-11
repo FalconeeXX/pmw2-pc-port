@@ -112,6 +112,7 @@ private:
         uint8_t ta0 = 0;
         uint8_t ta1 = 0;
         uint8_t aem = 0;
+        uint64_t clutHash = 0;
         bool operator==(const TexCacheKey &o) const = default;
     };
 
@@ -124,6 +125,7 @@ private:
             h = (h * 1315423911ull) ^ (static_cast<uint64_t>(k.w) << 16) ^ k.h;
             h = (h * 1315423911ull) ^ k.cbp ^ (static_cast<uint64_t>(k.cpsm) << 24) ^ (static_cast<uint64_t>(k.csa) << 16);
             h = (h * 1315423911ull) ^ (static_cast<uint64_t>(k.ta0) << 16) ^ (static_cast<uint64_t>(k.ta1) << 8) ^ k.aem;
+            h = (h * 1315423911ull) ^ k.clutHash;
             return static_cast<size_t>(h);
         }
     };
@@ -215,6 +217,9 @@ private:
     uint64_t m_vramGen = 1u;
     uint64_t m_pageGen[512]{};
     uint64_t m_blockGen[16384]{};
+    uint16_t m_clut[512]{};
+    uint32_t m_clutCbp[2]{};
+    bool m_clutLoaded = false;
     GSTransferCommand m_activeTransfer{};
     uint64_t m_frameCounter = 0u;
     std::unordered_map<uint32_t, GlFbo> m_fbos;

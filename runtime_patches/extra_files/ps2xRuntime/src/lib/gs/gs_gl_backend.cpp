@@ -24,6 +24,16 @@
 
 namespace
 {
+
+    constexpr uint32_t kPmw2ScratchBlock = 0x3800u;
+    struct Pmw2ScratchBacking
+    {
+        const GSGlBackend *owner = nullptr;
+        uint64_t generation = 0u;
+        std::vector<uint8_t> data;
+    };
+    thread_local Pmw2ScratchBacking g_pmw2Scratch;
+
     using GLchar = char;
     using GLsizeiptr = ptrdiff_t;
 
@@ -719,11 +729,16 @@ void GSGlBackend::SubmitTriangles(const GSDrawState &st, const GSVertex *verts, 
 
 void GSGlBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
 {
-    // GSGlBackend decodes CLUT palettes directly from VRAM on texture upload (keyed by cbp/cpsm/csa),
-    // so forwarding LoadClut into m_vramHelper is redundant and would break draw batching & lock m_queueMutex
-    // ~1,600+ times per frame for no effect.
-    (void)tex0;
-    (void)texclut;
+    const bool indexed = tex0.psm == GS_PSM_T4 || tex0.psm == GS_PSM_T4HL || tex0.psm == GS_PSM_T4HH
+                      || tex0.psm == GS_PSM_T8 || tex0.psm == GS_PSM_T8H;
+    if (!indexed || tex0.cld == 0u || tex0.cld > 5u)
+        return;
+    // Stage into EE-thread m_stageCmds (lock-free, preserves exact draw/upload ordering for CLD/CSA/CSM2)
+    PendingCmd cmd;
+    cmd.kind = PendingCmd::Kind::LoadClut;
+    cmd.tex0 = tex0;
+    cmd.texclut = texclut;
+    m_stageCmds.push_back(std::move(cmd));
 }
 
 void GSGlBackend::BeginTransfer(const GSTransferCommand &command)
@@ -938,6 +953,12 @@ bool GSGlBackend::ensureGlInitialized()
 
 void GSGlBackend::destroyGlResources()
 {
+    if (g_pmw2Scratch.owner == this)
+    {
+        g_pmw2Scratch.owner = nullptr;
+        g_pmw2Scratch.generation = 0u;
+    }
+
     if (!m_glInitialized)
         return;
     for (auto &[k, f] : m_fbos)
@@ -1046,28 +1067,31 @@ uint32_t GSGlBackend::getOrUploadTexture(const GSDrawState &state)
     const uint16_t w = std::clamp<uint16_t>(state.textureWidth, 1u, 1024u);
     const uint16_t h = std::clamp<uint16_t>(state.textureHeight, 1u, 1024u);
 
+
+    const bool scratchSource = g_pmw2Scratch.owner == this && g_pmw2Scratch.generation != 0u &&
+        tex0.tbp0 == kPmw2ScratchBlock && (tex0.psm == GS_PSM_CT32 || tex0.psm == GS_PSM_CT24 ||
+                                         tex0.psm == GS_PSM_CT16 || tex0.psm == GS_PSM_CT16S);
     const uint32_t texFbp = tex0.tbp0 / 32u;
 
     auto computeTexMaxPageGen = [&]() -> uint64_t
     {
-        const uint32_t startPage = (tex0.tbp0 / 32u) & 511u;
         uint32_t bpp = 32u;
         if (tex0.psm == GS_PSM_CT16 || tex0.psm == GS_PSM_CT16S) bpp = 16u;
         else if (tex0.psm == GS_PSM_T8) bpp = 8u;
         else if (tex0.psm == GS_PSM_T4) bpp = 4u;
         const uint32_t bytes = (std::max<uint32_t>(std::max<uint32_t>(tex0.tbw, 1u) * 64u, w) * h * bpp + 7u) / 8u;
-        const uint32_t numPages = std::clamp((bytes + 8191u) / 8192u, 1u, 256u);
-        uint64_t maxG = m_blockGen[tex0.tbp0 & 16383u];
+        const uint32_t totalBlocks = std::max<uint32_t>((bytes + 255u) / 256u, 1u);
+        const uint32_t startBlock = tex0.tbp0 & 16383u;
+        const uint32_t startPage = (startBlock / 32u) & 511u;
+        const uint32_t endPage = ((startBlock + totalBlocks - 1u) / 32u) & 511u;
+        const uint32_t numPages = std::clamp(((endPage + 512u - startPage) & 511u) + 1u, 1u, 256u);
+        uint64_t maxG = m_blockGen[startBlock];
+        const uint32_t checkBlocks = std::min<uint32_t>(totalBlocks, 32u);
+        for (uint32_t b = 0; b < checkBlocks; ++b)
+            maxG = std::max(maxG, m_blockGen[(startBlock + b) & 16383u]);
         for (uint32_t i = 0; i < numPages; ++i)
             maxG = std::max(maxG, m_pageGen[(startPage + i) & 511u]);
-        if (tex0.psm == GS_PSM_T8 || tex0.psm == GS_PSM_T4 ||
-            tex0.psm == GS_PSM_T8H || tex0.psm == GS_PSM_T4HL || tex0.psm == GS_PSM_T4HH)
-        {
-            const uint32_t clutPage = (tex0.cbp / 32u) & 511u;
-            maxG = std::max(maxG, m_pageGen[clutPage]);
-            maxG = std::max(maxG, m_blockGen[tex0.cbp & 16383u]);
-        }
-        return maxG;
+        return scratchSource ? std::max(maxG, g_pmw2Scratch.generation) : maxG;
     };
 
     // If this texture samples an active GPU Z-buffer (tbp0=zbp*32) that has NOT been overwritten
@@ -1141,18 +1165,86 @@ uint32_t GSGlBackend::getOrUploadTexture(const GSDrawState &state)
         }
     }
 
+    const bool paletted = (tex0.psm == GS_PSM_T8 || tex0.psm == GS_PSM_T4 ||
+                           tex0.psm == GS_PSM_T8H || tex0.psm == GS_PSM_T4HL || tex0.psm == GS_PSM_T4HH);
+
+    // Resolve CLUT palette from hardware-accurate GS CLUT cache (m_clut[512]) before cache lookup
+    // so CLD==0, CSA>0 sub-palettes, and CSM2 TEXCLUT loads hash to exact palette contents.
+    uint32_t clut[256]{};
+    uint64_t clutHash = 0u;
+    if (paletted)
+    {
+        const bool is4bit = (tex0.psm == GS_PSM_T4 || tex0.psm == GS_PSM_T4HL || tex0.psm == GS_PSM_T4HH);
+        const bool sixteenBit = (tex0.cpsm == GS_PSM_CT16 || tex0.cpsm == GS_PSM_CT16S);
+        const uint32_t entries = is4bit ? 16u : 256u;
+        const uint32_t csaMask = sixteenBit ? 0x1Fu : 0x0Fu;
+        const uint32_t base = (static_cast<uint32_t>(tex0.csa) & csaMask) << 4u;
+        uint64_t ch = 14695981039346656037ull;
+        for (uint32_t i = 0; i < entries; ++i)
+        {
+            uint32_t raw = 0u;
+            const bool clampCsm1PaletteBank = !sixteenBit && tex0.csm == 0u && !is4bit;
+            const uint32_t idx = clampCsm1PaletteBank
+                ? std::min((i & 0xF0u) + base, 240u) + (i & 0x0Fu)
+                : (base + i) & (sixteenBit ? 0x1FFu : 0x0FFu);
+            if (m_clutLoaded)
+            {
+                if (sixteenBit)
+                    raw = m_clut[idx];
+                else
+                    raw = static_cast<uint32_t>(m_clut[idx]) | (static_cast<uint32_t>(m_clut[idx + 256u]) << 16u);
+            }
+            else if (m_vram)
+            {
+                const auto source = tex0.csm == 0u
+                    ? GSMem::ClutCsm1Coordinates(clampCsm1PaletteBank ? idx : i)
+                    : GSMem::Extent2D{ (static_cast<uint32_t>(state.texclut.cou) << 4u) + i, state.texclut.cov };
+                const uint32_t width = tex0.csm == 0u ? 1u : std::max<uint32_t>(state.texclut.cbw, 1u);
+                if (tex0.cpsm == GS_PSM_CT16)       raw = GSMem::ReadCT16(m_vram, tex0.cbp, width, source.x, source.y);
+                else if (tex0.cpsm == GS_PSM_CT16S) raw = GSMem::ReadCT16S(m_vram, tex0.cbp, width, source.x, source.y);
+                else if (tex0.cpsm == GS_PSM_CT24)  raw = GSMem::ReadCT24(m_vram, tex0.cbp, width, source.x, source.y);
+                else                               raw = GSMem::ReadCT32(m_vram, tex0.cbp, width, source.x, source.y);
+            }
+
+            if (sixteenBit)
+            {
+                const uint8_t r = static_cast<uint8_t>((raw & 0x1Fu) << 3);
+                const uint8_t g = static_cast<uint8_t>(((raw >> 5) & 0x1Fu) << 3);
+                const uint8_t b = static_cast<uint8_t>(((raw >> 10) & 0x1Fu) << 3);
+                uint8_t a = ((raw >> 15) & 1u) ? state.texa.ta1 : state.texa.ta0;
+                if (state.texa.aem && r == 0 && g == 0 && b == 0) a = 0;
+                clut[i] = static_cast<uint32_t>(r) | (static_cast<uint32_t>(g) << 8) |
+                          (static_cast<uint32_t>(b) << 16) | (static_cast<uint32_t>(a) << 24);
+            }
+            else if (tex0.cpsm == GS_PSM_CT24)
+            {
+                const uint32_t rgb = raw & 0x00FFFFFFu;
+                const uint8_t a = (state.texa.aem && rgb == 0u) ? 0u : state.texa.ta0;
+                clut[i] = rgb | (static_cast<uint32_t>(a) << 24);
+            }
+            else
+            {
+                clut[i] = raw;
+            }
+            ch ^= clut[i];
+            ch *= 1099511628211ull;
+        }
+        clutHash = ch;
+    }
+
     TexCacheKey key{};
     key.tbp0 = tex0.tbp0;
     key.tbw = std::max<uint16_t>(tex0.tbw, 1u);
     key.psm = tex0.psm;
     key.w = w;
     key.h = h;
-    key.cbp = tex0.cbp;
+    key.cbp = paletted ? 0u : tex0.cbp;
     key.cpsm = tex0.cpsm;
-    key.csa = tex0.csa;
+    key.csa = paletted ? 0u : tex0.csa;
     key.ta0 = state.texa.ta0;
     key.ta1 = state.texa.ta1;
     key.aem = state.texa.aem ? 1u : 0u;
+    key.clutHash = clutHash;
 
     const uint64_t curPageGen = computeTexMaxPageGen();
     auto &gfxCfg = pmw2_gfx::config();
@@ -1168,70 +1260,12 @@ uint32_t GSGlBackend::getOrUploadTexture(const GSDrawState &state)
 
     const auto decT0 = s_glPerf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
-    // Decode PS2 swizzled texture (+ CLUT if paletted) directly from m_vram (lock-free, zero per-pixel mutex!)
+    // Decode PS2 swizzled texture directly from m_vram (lock-free, zero per-pixel mutex!)
     m_texDecodeBuf.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
     uint8_t *dst = m_texDecodeBuf.data();
-    uint8_t *vram = m_vram;
+    uint8_t *vram = scratchSource ? g_pmw2Scratch.data.data() : m_vram;
     const uint32_t tbp0 = tex0.tbp0;
     const uint32_t tbw = std::max<uint32_t>(tex0.tbw, 1u);
-    const bool paletted = (tex0.psm == GS_PSM_T8 || tex0.psm == GS_PSM_T4 ||
-                           tex0.psm == GS_PSM_T8H || tex0.psm == GS_PSM_T4HL || tex0.psm == GS_PSM_T4HH);
-
-    auto readVramFast = [&](uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y) -> uint32_t
-    {
-        if (!vram) return 0u;
-        switch (psm)
-        {
-        case GS_PSM_CT32:  return GSMem::ReadCT32(vram, bp, bw, x, y);
-        case GS_PSM_CT24:  return GSMem::ReadCT24(vram, bp, bw, x, y);
-        case GS_PSM_CT16:  return GSMem::ReadCT16(vram, bp, bw, x, y);
-        case GS_PSM_CT16S: return GSMem::ReadCT16S(vram, bp, bw, x, y);
-        case GS_PSM_T8:    return GSMem::ReadP8(vram, bp, bw, x, y);
-        case GS_PSM_T4:    return GSMem::ReadP4(vram, bp, bw, x, y);
-        case GS_PSM_T8H:   return GSMem::ReadP8H(vram, bp, bw, x, y);
-        case GS_PSM_T4HL:  return GSMem::ReadP4HL(vram, bp, bw, x, y);
-        case GS_PSM_T4HH:  return GSMem::ReadP4HH(vram, bp, bw, x, y);
-        default:           return m_vramHelper.ReadVram(psm, bp, bw, x, y);
-        }
-    };
-
-    // Pre-decode CLUT once per texture upload if paletted
-    uint32_t clut[256]{};
-    if (paletted)
-    {
-        const bool is4bit = (tex0.psm == GS_PSM_T4 || tex0.psm == GS_PSM_T4HL || tex0.psm == GS_PSM_T4HH);
-        const uint32_t entries = is4bit ? 16u : 256u;
-        const uint32_t csaOff = static_cast<uint32_t>(tex0.csa) * 16u;
-        for (uint32_t i = 0; i < entries; ++i)
-        {
-            uint32_t ci = i;
-            if (tex0.csm == 0u && entries == 256u)
-            {
-                // CSM1 block swizzle: swap bits 3 and 4
-                const uint32_t b3 = (ci >> 3) & 1u;
-                const uint32_t b4 = (ci >> 4) & 1u;
-                ci = (ci & ~0x18u) | (b3 << 4) | (b4 << 3);
-            }
-            const uint32_t idx = (ci + csaOff) & 0xFFu;
-            const uint32_t cx = is4bit ? (idx & 7u) : (idx & 15u);
-            const uint32_t cy = is4bit ? (idx >> 3) : (idx >> 4);
-            uint32_t raw = readVramFast(tex0.cpsm, tex0.cbp, 1u, cx, cy);
-            if (tex0.cpsm == GS_PSM_CT16 || tex0.cpsm == GS_PSM_CT16S)
-            {
-                const uint8_t r = static_cast<uint8_t>((raw & 0x1Fu) << 3);
-                const uint8_t g = static_cast<uint8_t>(((raw >> 5) & 0x1Fu) << 3);
-                const uint8_t b = static_cast<uint8_t>(((raw >> 10) & 0x1Fu) << 3);
-                uint8_t a = ((raw >> 15) & 1u) ? state.texa.ta1 : state.texa.ta0;
-                if (state.texa.aem && r == 0 && g == 0 && b == 0) a = 0;
-                clut[i] = static_cast<uint32_t>(r) | (static_cast<uint32_t>(g) << 8) |
-                          (static_cast<uint32_t>(b) << 16) | (static_cast<uint32_t>(a) << 24);
-            }
-            else
-            {
-                clut[i] = raw;
-            }
-        }
-    }
 
     if (vram)
     {
@@ -1407,7 +1441,7 @@ uint32_t GSGlBackend::getOrUploadTexture(const GSDrawState &state)
     entry.settingsGen = curSettingsGen;
 
     // Simple LRU eviction to keep GPU texture memory bounded across long multi-level sessions
-    if (m_texCache.size() > 512u)
+    if (m_texCache.size() > 1024u)
     {
         for (auto it = m_texCache.begin(); it != m_texCache.end();)
         {
@@ -1794,18 +1828,109 @@ void GSGlBackend::executeCommandList(std::vector<PendingCmd> &cmds)
         switch (cmd.kind)
         {
         case PendingCmd::Kind::Reset:
+            if (g_pmw2Scratch.owner == this)
+                g_pmw2Scratch.generation = 0u;
+
             m_hasBatchState = false;
             m_vramGen++;
             m_zbpDrawGen.clear();
+            m_clutLoaded = false;
+            m_clutCbp[0] = m_clutCbp[1] = 0u;
+            std::memset(m_clut, 0, sizeof(m_clut));
             for (auto &[k, f] : m_fbos) f.hasContent = false;
             break;
 
         case PendingCmd::Kind::LoadClut:
-            m_vramHelper.LoadClut(cmd.tex0, cmd.texclut);
+        {
+            const GSTex0Reg &t0 = cmd.tex0;
+            const GSTexClutReg &tc = cmd.texclut;
+            bool doLoad = false;
+            switch (t0.cld)
+            {
+            case 1u:
+                doLoad = true;
+                break;
+            case 2u:
+                m_clutCbp[0] = t0.cbp;
+                doLoad = true;
+                break;
+            case 3u:
+                m_clutCbp[1] = t0.cbp;
+                doLoad = true;
+                break;
+            case 4u:
+                if (m_clutCbp[0] != t0.cbp || !m_clutLoaded)
+                {
+                    m_clutCbp[0] = t0.cbp;
+                    doLoad = true;
+                }
+                break;
+            case 5u:
+                if (m_clutCbp[1] != t0.cbp || !m_clutLoaded)
+                {
+                    m_clutCbp[1] = t0.cbp;
+                    doLoad = true;
+                }
+                break;
+            default:
+                break;
+            }
+            if (doLoad && m_vram)
+            {
+                const bool fourBit = (t0.psm == GS_PSM_T4 || t0.psm == GS_PSM_T4HL || t0.psm == GS_PSM_T4HH);
+                const bool eightBit = (t0.psm == GS_PSM_T8 || t0.psm == GS_PSM_T8H);
+                const bool sixteenBit = (t0.cpsm == GS_PSM_CT16 || t0.cpsm == GS_PSM_CT16S);
+                const bool thirtyTwoBit = (t0.cpsm == GS_PSM_CT32 || t0.cpsm == GS_PSM_CT24);
+                if ((fourBit || eightBit) && (sixteenBit || thirtyTwoBit))
+                {
+                    const uint32_t entryCount = fourBit ? 16u : 256u;
+                    const uint32_t csaMask = sixteenBit ? 0x1Fu : 0x0Fu;
+                    const uint32_t destBase = (static_cast<uint32_t>(t0.csa) & csaMask) << 4u;
+                    const bool loadCsm1Suffix = (t0.csm == 0u && thirtyTwoBit && !fourBit);
+                    const uint32_t firstEntry = loadCsm1Suffix ? destBase : 0u;
+                    for (uint32_t entry = firstEntry; entry < entryCount; ++entry)
+                    {
+                        uint32_t sx = 0u, sy = 0u, sw = 1u;
+                        if (t0.csm == 0u)
+                        {
+                            const auto source = GSMem::ClutCsm1Coordinates(entry);
+                            sx = source.x;
+                            sy = source.y;
+                        }
+                        else
+                        {
+                            sw = tc.cbw != 0u ? static_cast<uint32_t>(tc.cbw) : 1u;
+                            sx = (static_cast<uint32_t>(tc.cou) << 4u) + entry;
+                            sy = tc.cov;
+                        }
+                        uint32_t raw = 0u;
+                        if (t0.cpsm == GS_PSM_CT16)       raw = GSMem::ReadCT16(m_vram, t0.cbp, sw, sx, sy);
+                        else if (t0.cpsm == GS_PSM_CT16S) raw = GSMem::ReadCT16S(m_vram, t0.cbp, sw, sx, sy);
+                        else if (t0.cpsm == GS_PSM_CT24)  raw = GSMem::ReadCT24(m_vram, t0.cbp, sw, sx, sy);
+                        else                              raw = GSMem::ReadCT32(m_vram, t0.cbp, sw, sx, sy);
+                        const uint32_t dstIdx = (loadCsm1Suffix ? entry : (destBase + entry)) & (sixteenBit ? 0x1FFu : 0x0FFu);
+                        if (sixteenBit)
+                        {
+                            m_clut[dstIdx] = static_cast<uint16_t>(raw);
+                        }
+                        else
+                        {
+                            m_clut[dstIdx] = static_cast<uint16_t>(raw & 0xFFFFu);
+                            m_clut[dstIdx + 256u] = static_cast<uint16_t>(raw >> 16u);
+                        }
+                    }
+                    m_clutLoaded = true;
+                }
+            }
             break;
+        }
 
         case PendingCmd::Kind::BeginTransfer:
             m_activeTransfer = cmd.transfer;
+
+            if (cmd.transfer.direction == 2u && cmd.transfer.bitbltbuf.dbp == kPmw2ScratchBlock &&
+                g_pmw2Scratch.owner == this)
+                g_pmw2Scratch.generation = 0u;
             m_vramHelper.BeginTransfer(cmd.transfer);
             if (cmd.transfer.direction == 2u) // Local-to-local VRAM copy modifies destination pages
             {
@@ -1836,6 +1961,47 @@ void GSGlBackend::executeCommandList(std::vector<PendingCmd> &cmds)
         {
             static const bool s_glPerf = std::getenv("PS2X_PERF_LOG") != nullptr;
             const auto upT0 = s_glPerf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            // PMW2 (FORES1AE bear/crates fix, v1.2.5): the game clears its
+            // 128x320 CT32 scratch render target at DBP 0x3800 with an all-zero
+            // IMAGE transfer. On GS hardware the GPU target owns that area; with
+            // the GL backend the zero upload wipes the CT16 palette at CBP 14351
+            // sitting in the same pages, making the bear invisible/garbled.
+            // Skip only this exact all-zero clear (verified in texture-qa trace).
+            {
+                const auto &transfer = m_activeTransfer;
+                if (transfer.direction == 0u && transfer.bitbltbuf.dbp == 0x3800u &&
+                    transfer.bitbltbuf.dbw == 2u && transfer.bitbltbuf.dpsm == GS_PSM_CT32 &&
+                    transfer.trxpos.dsax == 0u && transfer.trxpos.dsay == 0u &&
+                    transfer.trxreg.rrw == 128u && transfer.trxreg.rrh == 320u &&
+                    cmd.uploadBytes.size() == 128u * 320u * 4u &&
+                    std::all_of(cmd.uploadBytes.begin(), cmd.uploadBytes.end(),
+                                [](uint8_t byte) { return byte == 0u; }))
+                {
+                    break;
+                }
+            }
+
+            const auto &scratchTransfer = m_activeTransfer;
+            if (scratchTransfer.direction == 0u && scratchTransfer.bitbltbuf.dbp == kPmw2ScratchBlock &&
+                scratchTransfer.bitbltbuf.dbw == 2u && scratchTransfer.bitbltbuf.dpsm == GS_PSM_CT32 &&
+                scratchTransfer.trxpos.dsax == 0u && scratchTransfer.trxpos.dsay == 0u &&
+                scratchTransfer.trxreg.rrw == 128u && scratchTransfer.trxreg.rrh == 224u &&
+                cmd.uploadBytes.size() == 128u * 224u * 4u)
+            {
+                if (g_pmw2Scratch.owner != this || g_pmw2Scratch.generation == 0u)
+                    g_pmw2Scratch.data.assign(GSMem::MEMORY_SIZE, 0u);
+                uint32_t column = 0u, row = 0u;
+                GSMem::UploadLinearRect(g_pmw2Scratch.data.data(), kPmw2ScratchBlock, 2u,
+                                        GS_PSM_CT32, 0u, 0u, 128u, column, row,
+                                        cmd.uploadBytes.data(), 128u * 224u);
+                g_pmw2Scratch.owner = this;
+                g_pmw2Scratch.generation = ++m_vramGen;
+                if (auto it = m_fbos.find(kPmw2ScratchBlock / 32u); it != m_fbos.end())
+                    it->second.lastUploadGen = m_vramGen;
+                break;
+            }
+            if (g_pmw2Scratch.owner == this && scratchTransfer.bitbltbuf.dbp == kPmw2ScratchBlock)
+                g_pmw2Scratch.generation = 0u;
             m_vramHelper.UploadImage(cmd.uploadBytes.data(), static_cast<uint32_t>(cmd.uploadBytes.size()));
             if (s_glPerf)
             {
@@ -1843,6 +2009,7 @@ void GSGlBackend::executeCommandList(std::vector<PendingCmd> &cmds)
                 ++g_glPerfBreak.uploadCnt;
             }
             ++m_vramGen;
+            // CLD comparison registers are independent of writes to source VRAM.
             const uint32_t dbp = m_activeTransfer.bitbltbuf.dbp;
             const uint32_t dbw = std::max<uint32_t>(m_activeTransfer.bitbltbuf.dbw, 1u);
             const uint8_t dpsm = m_activeTransfer.bitbltbuf.dpsm;
@@ -1852,35 +2019,48 @@ void GSGlBackend::executeCommandList(std::vector<PendingCmd> &cmds)
                                  : 32u;
             const uint32_t basePage = dbp / 32u;
             const uint32_t pageStride = (dpsm == GS_PSM_T4 || dpsm == GS_PSM_T8) ? std::max<uint32_t>(dbw / 2u, 1u) : dbw;
-            // Small CLUT-sized uploads (<= 1024 bytes, e.g. 16 or 256 palette entries) only touch 1..4 blocks:
-            // mark m_blockGen so we don't falsely invalidate the other 28..31 CLUTs sharing the same 8KB page!
-            if (cmd.uploadBytes.size() <= 1024u && m_activeTransfer.trxpos.dsax == 0u && m_activeTransfer.trxpos.dsay == 0u)
+            const uint32_t startBlock = dbp & 16383u;
+            const uint32_t uploadBlocks = std::clamp((static_cast<uint32_t>(cmd.uploadBytes.size()) + 255u) / 256u, 1u, 4096u);
+            const uint32_t endPageByBytes = ((startBlock + uploadBlocks - 1u) / 32u) & 511u;
+            const uint32_t numPagesByBytes = std::clamp(((endPageByBytes + 512u - (basePage & 511u)) & 511u) + 1u, 1u, 128u);
+
+            // Always mark exact linear block & page span (handles non-page-aligned dbp % 32 != 0
+            // and small <= 1024-byte textures/chunks so stale VRAM never leaks into m_texCache).
+            for (uint32_t b = 0; b < std::min<uint32_t>(uploadBlocks, 64u); ++b)
+                m_blockGen[(startBlock + b) & 16383u] = m_vramGen;
+            for (uint32_t p = 0; p < numPagesByBytes; ++p)
             {
-                const uint32_t numBlocks = std::clamp((static_cast<uint32_t>(cmd.uploadBytes.size()) + 255u) / 256u, 1u, 4u);
-                for (uint32_t b = 0; b < numBlocks; ++b)
-                    m_blockGen[(dbp + b) & 16383u] = m_vramGen;
+                const uint32_t pg = (basePage + p) & 511u;
+                m_pageGen[pg] = m_vramGen;
+                m_zbpDrawGen.erase(pg);
             }
-            else if (m_activeTransfer.trxreg.rrw > 0u && m_activeTransfer.trxreg.rrh > 0u)
+
+            if (m_activeTransfer.trxreg.rrw > 0u && m_activeTransfer.trxreg.rrh > 0u)
             {
-                m_blockGen[dbp & 16383u] = m_vramGen;
                 const uint32_t rowStart = m_activeTransfer.trxpos.dsay / pageH;
                 const uint32_t rowEnd = (m_activeTransfer.trxpos.dsay + m_activeTransfer.trxreg.rrh - 1u) / pageH;
                 const uint32_t colStart = m_activeTransfer.trxpos.dsax / pageW;
                 const uint32_t colEnd = (m_activeTransfer.trxpos.dsax + m_activeTransfer.trxreg.rrw - 1u) / pageW;
+                const uint32_t unalignedSpill = ((dbp & 31u) != 0u) ? 1u : 0u;
                 for (uint32_t pr = rowStart; pr <= rowEnd; ++pr)
                     for (uint32_t pc = colStart; pc <= colEnd; ++pc)
-                        m_pageGen[(basePage + pr * pageStride + pc) & 511u] = m_vramGen;
+                    {
+                        const uint32_t pg = (basePage + pr * pageStride + pc) & 511u;
+                        m_pageGen[pg] = m_vramGen;
+                        m_zbpDrawGen.erase(pg);
+                        if (unalignedSpill)
+                        {
+                            const uint32_t pgNext = (pg + 1u) & 511u;
+                            m_pageGen[pgNext] = m_vramGen;
+                            m_zbpDrawGen.erase(pgNext);
+                        }
+                    }
                 if (auto itFbo = m_fbos.find((basePage + rowStart * pageStride) & 511u); itFbo != m_fbos.end())
                     itFbo->second.lastUploadGen = m_vramGen;
             }
             else
             {
-                m_blockGen[dbp & 16383u] = m_vramGen;
-                const uint32_t startPage = basePage & 511u;
-                const uint32_t numPages = std::clamp((static_cast<uint32_t>(cmd.uploadBytes.size()) + 8191u) / 8192u, 1u, 128u);
-                for (uint32_t p = 0; p < numPages; ++p)
-                    m_pageGen[(startPage + p) & 511u] = m_vramGen;
-                if (auto itFbo = m_fbos.find(startPage); itFbo != m_fbos.end())
+                if (auto itFbo = m_fbos.find(basePage & 511u); itFbo != m_fbos.end())
                     itFbo->second.lastUploadGen = m_vramGen;
             }
             break;

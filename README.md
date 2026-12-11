@@ -18,6 +18,24 @@ Native Windows PC port of **Pac-Man World 2 (Europe PAL, `SCES_508.88`)**, built
 - **F11** or **Alt + Enter**: Toggle Fullscreen
 - **F9**: Toggle 16:9 Widescreen Stretch
 - **F10**: Toggle FPS Counter
+- **F8**: Lock/unlock mouse cursor for 360° mouse-look (or hold **Right Mouse Button** to drag-look)
+
+## Keyboard & Mouse Controls (v1.2.5+)
+| Action | Keys |
+| :--- | :--- |
+| Move | `W A S D` / Arrow keys |
+| Jump (Cross) | `Space` / `X` |
+| Rev-Roll / Flip-Kick (Square) | `Left Shift` / `Left Click` / `F` / `Z` |
+| Butt-Bounce / Back (Circle) | `Left Ctrl` / `C` / `Backspace` |
+| Triangle | `R` / `V` |
+| Camera left / right (L1 / R1) | `Q` / `E` |
+| Center camera | `Middle Click` |
+| L2 / R2 | `Left Alt` or `1` / `Right Shift` or `2` |
+| Pause (Start) / Select | `Esc` or `Enter` / `Tab` |
+| 360° camera | Mouse (`F8` lock or hold `Right Click`) |
+
+## Changelog
+- **v1.2.5** — Fixed corrupted/invisible textures (Level 2 *The Bear Basics*: bear, crates; palette/CLUT cache rewrite in the OpenGL renderer), protection against a scratch-buffer upload overwriting graphics palettes, adaptive audio resampling for FMV and gameplay, classic PC keyboard layout and 360° mouse camera.
 
 ## Features
 - Native OpenGL 3.3 hardware renderer with 1x–4x internal resolution scaling
