@@ -338,6 +338,20 @@ void main()
 }
 )GLSL";
 
+    constexpr GSMem::Extent2D gsPageExtent(uint8_t psm)
+    {
+        switch (psm)
+        {
+        case GS_PSM_T4: return GSMem::PixelStorageTraits<GSMem::P4>::PageExtent();
+        case GS_PSM_T8: return GSMem::PixelStorageTraits<GSMem::P8>::PageExtent();
+        case GS_PSM_CT16:
+        case GS_PSM_CT16S:
+        case GS_PSM_Z16:
+        case GS_PSM_Z16S: return GSMem::PixelStorageTraits<GSMem::C16>::PageExtent();
+        default: return GSMem::PixelStorageTraits<GSMem::C32>::PageExtent();
+        }
+    }
+
     double zMaxForPsm(uint8_t zpsm)
     {
         if (zpsm == GS_PSM_Z16 || zpsm == GS_PSM_Z16S)
@@ -1075,22 +1089,20 @@ uint32_t GSGlBackend::getOrUploadTexture(const GSDrawState &state)
 
     auto computeTexMaxPageGen = [&]() -> uint64_t
     {
-        uint32_t bpp = 32u;
-        if (tex0.psm == GS_PSM_CT16 || tex0.psm == GS_PSM_CT16S) bpp = 16u;
-        else if (tex0.psm == GS_PSM_T8) bpp = 8u;
-        else if (tex0.psm == GS_PSM_T4) bpp = 4u;
-        const uint32_t bytes = (std::max<uint32_t>(std::max<uint32_t>(tex0.tbw, 1u) * 64u, w) * h * bpp + 7u) / 8u;
-        const uint32_t totalBlocks = std::max<uint32_t>((bytes + 255u) / 256u, 1u);
-        const uint32_t startBlock = tex0.tbp0 & 16383u;
-        const uint32_t startPage = (startBlock / 32u) & 511u;
-        const uint32_t endPage = ((startBlock + totalBlocks - 1u) / 32u) & 511u;
-        const uint32_t numPages = std::clamp(((endPage + 512u - startPage) & 511u) + 1u, 1u, 256u);
-        uint64_t maxG = m_blockGen[startBlock];
-        const uint32_t checkBlocks = std::min<uint32_t>(totalBlocks, 32u);
-        for (uint32_t b = 0; b < checkBlocks; ++b)
-            maxG = std::max(maxG, m_blockGen[(startBlock + b) & 16383u]);
-        for (uint32_t i = 0; i < numPages; ++i)
-            maxG = std::max(maxG, m_pageGen[(startPage + i) & 511u]);
+        const auto page = gsPageExtent(tex0.psm);
+        const uint32_t pagesWide = (w + page.x - 1u) / page.x;
+        const uint32_t pagesHigh = (h + page.y - 1u) / page.y;
+        const uint32_t stride = std::max<uint32_t>(tex0.tbw, 1u) * 64u / page.x;
+        const uint32_t spill = (tex0.tbp0 % 32u) != 0u ? 1u : 0u;
+        uint64_t maxG = m_blockGen[tex0.tbp0 & 16383u];
+        // GS blocks are swizzled within each page. An unaligned base can spill
+        // into the next page even when the texture is only one row high.
+        for (uint32_t row = 0; row < pagesHigh; ++row)
+        {
+            const uint32_t first = texFbp + row * stride;
+            for (uint32_t col = 0; col < pagesWide + spill; ++col)
+                maxG = std::max(maxG, m_pageGen[(first + col) & 511u]);
+        }
         return scratchSource ? std::max(maxG, g_pmw2Scratch.generation) : maxG;
     };
 
@@ -2013,12 +2025,11 @@ void GSGlBackend::executeCommandList(std::vector<PendingCmd> &cmds)
             const uint32_t dbp = m_activeTransfer.bitbltbuf.dbp;
             const uint32_t dbw = std::max<uint32_t>(m_activeTransfer.bitbltbuf.dbw, 1u);
             const uint8_t dpsm = m_activeTransfer.bitbltbuf.dpsm;
-            const uint32_t pageW = (dpsm == GS_PSM_T4 || dpsm == GS_PSM_T8) ? 128u : 64u;
-            const uint32_t pageH = (dpsm == GS_PSM_T4) ? 128u
-                                 : (dpsm == GS_PSM_T8 || dpsm == GS_PSM_CT16 || dpsm == GS_PSM_CT16S) ? 64u
-                                 : 32u;
+            const auto page = gsPageExtent(dpsm);
+            const uint32_t pageW = page.x;
+            const uint32_t pageH = page.y;
             const uint32_t basePage = dbp / 32u;
-            const uint32_t pageStride = (dpsm == GS_PSM_T4 || dpsm == GS_PSM_T8) ? std::max<uint32_t>(dbw / 2u, 1u) : dbw;
+            const uint32_t pageStride = dbw * 64u / pageW;
             const uint32_t startBlock = dbp & 16383u;
             const uint32_t uploadBlocks = std::clamp((static_cast<uint32_t>(cmd.uploadBytes.size()) + 255u) / 256u, 1u, 4096u);
             const uint32_t endPageByBytes = ((startBlock + uploadBlocks - 1u) / 32u) & 511u;
