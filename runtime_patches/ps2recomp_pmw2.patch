@@ -4095,7 +4095,7 @@ index ec69e25..7d0b1a2 100644
      {
          return PixelStorageTraits<C32>::Read(PageTableC32, data, bp, bw, x, y);
 diff --git a/ps2xRuntime/src/lib/ps2_audio_stream.cpp b/ps2xRuntime/src/lib/ps2_audio_stream.cpp
-index 70af41d..7fecfa4 100644
+index 70af41d..7a973f4 100644
 --- a/ps2xRuntime/src/lib/ps2_audio_stream.cpp
 +++ b/ps2xRuntime/src/lib/ps2_audio_stream.cpp
 @@ -9,6 +9,10 @@
@@ -4376,7 +4376,7 @@ index 70af41d..7fecfa4 100644
      }
  #endif
  }
-@@ -161,6 +381,28 @@ uint64_t spu2AudioLatencyDroppedFrames()
+@@ -161,9 +381,32 @@ uint64_t spu2AudioLatencyDroppedFrames()
      return ring ? ring->latencyDroppedFrames() : 0u;
  }
  
@@ -4404,8 +4404,13 @@ index 70af41d..7fecfa4 100644
 +
  struct Spu2AudioOutput::Impl
  {
-     Spu2FrameRing ring{kRingFrames, kPrebufferFrames, kMaxLatencyFrames, kTargetLatencyFrames};
-@@ -181,12 +423,14 @@ struct Spu2AudioOutput::Impl
+-    Spu2FrameRing ring{kRingFrames, kPrebufferFrames, kMaxLatencyFrames, kTargetLatencyFrames};
++    // Start gameplay with 50 ms buffered and keep one additional callback in reserve.
++    Spu2FrameRing ring{kRingFrames, kSpu2SampleRate / 20u, kMaxLatencyFrames, kTargetLatencyFrames + 480u};
+     bool started = false;
+     bool unavailable = false;
+ #if !defined(PLATFORM_VITA)
+@@ -181,12 +424,14 @@ struct Spu2AudioOutput::Impl
          stream = LoadAudioStream(kSpu2SampleRate, 16u, 2u);
          if (!IsAudioStreamValid(stream))
          {
@@ -4420,7 +4425,7 @@ index 70af41d..7fecfa4 100644
          started = true;
  #endif
      }
-@@ -277,13 +521,32 @@ namespace
+@@ -277,13 +522,32 @@ namespace
  
  void Spu2AudioOutput::submit(const int16_t *samples, size_t frames)
  {
@@ -8450,10 +8455,10 @@ index 6974254..c115218 100644
  
      // Upper opcode decoding (bits 5:0 of upper word)
 diff --git a/ps2xRuntime/src/main.cpp b/ps2xRuntime/src/main.cpp
-index 563bcbd..4d85e39 100644
+index 563bcbd..a174492 100644
 --- a/ps2xRuntime/src/main.cpp
 +++ b/ps2xRuntime/src/main.cpp
-@@ -1,5 +1,173 @@
+@@ -1,5 +1,152 @@
  #include "ps2_runtime.h"
  #include "games_database.h"
 +#include "game_overrides.h"
@@ -8510,93 +8515,72 @@ index 563bcbd..4d85e39 100644
 +                const float large01 = (m2Timer > 0 && m2Val > 0u) ? (static_cast<float>(m2Val) / 255.0f) : 0.0f;
 +                PSPadBackend::setRumble(0, small01, large01);
 +
-+                s_origPacSetRenderCamera(rdram, ctx, rt);
-+            });
-+        }
-+
-+        // 360° Camera hook: active for Right-Stick (when enabled) AND Mouse-Look (Right-Click drag or F8 lock)
-+        static PS2Runtime::RecompiledFunction s_origCrashCamUpdate = nullptr;
-+        s_origCrashCamUpdate = runtime.lookupFunction(0x0013C188u);
-+        if (s_origCrashCamUpdate)
-+        {
-+            runtime.registerFunction(0x0013C188u, [](uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
-+            {
-+                s_origCrashCamUpdate(rdram, ctx, rt);
-+
++                // Orbit the live render camera. CrashCam's smoothing delta is
++                // frequently zero and is not a camera-to-player vector.
 +                const auto &cfg = pmw2_gfx::config();
-+                const bool mouseLook = pmw2IsMouseLookActive();
-+                if ((!cfg.rightStickCamera.load(std::memory_order_relaxed) && !mouseLook) ||
-+                    cfg.overlayOpen.load(std::memory_order_acquire))
-+                {
-+                    return;
-+                }
-+
-+                static auto s_lastCamTime = std::chrono::steady_clock::now();
++                const bool mouse = pmw2IsMouseLookActive();
++                static float yaw = 0.f, pitch = 0.f;
++                static uint32_t lastPlayer = 0;
++                static auto last = std::chrono::steady_clock::now();
 +                const auto now = std::chrono::steady_clock::now();
-+                const float dt = std::clamp(std::chrono::duration<float>(now - s_lastCamTime).count(), 0.001f, 0.05f);
-+                s_lastCamTime = now;
-+
-+                float rx = 0.0f, ry = 0.0f;
-+                PSPadBackend::getLatestRightStick(0, rx, ry);
-+
-+                static bool s_loggedCam = false;
-+                if (!s_loggedCam)
-+                {
-+                    s_loggedCam = true;
-+                    float px = 0.0f, py = 0.0f, pz = 0.0f, yaw = 0.0f;
-+                    std::memcpy(&px, rdram + 0x00350700u, 4);
-+                    std::memcpy(&py, rdram + 0x00350704u, 4);
-+                    std::memcpy(&pz, rdram + 0x00350708u, 4);
-+                    std::memcpy(&yaw, rdram + 0x00605C64u, 4);
-+                    std::cout << "[PMW2][Camera] CrashCamUpdate 360 hook active: pos=(" << px << "," << py << "," << pz
-+                              << ") yaw=" << yaw << std::endl;
++                float dt = std::clamp(std::chrono::duration<float>(now-last).count(),0.f,.05f);
++                last = now;
++                auto read = [&](uint32_t at) {
++                    uint32_t value;
++                    std::memcpy(&value, rdram+at, 4);
++                    return value;
++                };
++                const auto player = gp == 0x5f98f0u ? read(gp-0x1914u) : 0u;
++                if (player != lastPlayer) { lastPlayer=player; yaw=pitch=0.f; }
++                if ((!mouse && !cfg.rightStickCamera.load()) || cfg.overlayOpen.load() ||
++                    player<0x100000u || player>0x1ffff00u || read(gp+0x204u)!=0x23FA88u ||
++                    read(gp-0x1ABCu) || read(gp+0x10E4u)) {
++                    yaw=pitch=0.f;
++                    s_origPacSetRenderCamera(rdram,ctx,rt);
++                    return;
 +                }
-+
-+                const float deadzone = mouseLook ? 0.02f : 0.16f;
-+                if (std::fabs(rx) < deadzone) rx = 0.0f;
-+                if (std::fabs(ry) < deadzone) ry = 0.0f;
-+                if (rx == 0.0f && ry == 0.0f)
++                float rx=0,ry=0;
++                PSPadBackend::getLatestRightStick(0,rx,ry);
++                const float dz=mouse?.02f:.16f;
++                const float speed=dt*2.35f*(mouse?1.f:std::clamp(cfg.cameraSensitivity.load(),.25f,2.5f));
++                if (std::abs(rx)>dz) yaw=std::remainder(yaw+rx*speed*(cfg.cameraInvertX.load()?-1.f:1.f),6.2831853f);
++                if (std::abs(ry)>dz) pitch=std::clamp(pitch+ry*speed*(cfg.cameraInvertY.load()?-1.f:1.f),-.6f,.6f);
++                struct V { float x,y,z; };
++                V pivot,eye,up,dir;
++                std::memcpy(&pivot,rdram+player+32,12);
++                std::memcpy(&eye,rdram+0x3338d0,12);
++                std::memcpy(&up,rdram+0x3338e0,12);
++                std::memcpy(&dir,rdram+0x3338f0,12);
++                pivot.y-=3.f;
++                const V rel{eye.x-pivot.x,eye.y-pivot.y,eye.z-pivot.z};
++                const float dist=std::hypot(rel.x,rel.z);
++                if ((yaw==0.f && pitch==0.f) || !(dist>1.f && dist<200.f && std::abs(rel.y)<200.f)) {
++                    s_origPacSetRenderCamera(rdram,ctx,rt);
 +                    return;
-+
-+                const float sens = std::clamp(cfg.cameraSensitivity.load(std::memory_order_relaxed), 0.25f, 2.50f);
-+                const float invX = cfg.cameraInvertX.load(std::memory_order_relaxed) ? -1.0f : 1.0f;
-+                const float invY = cfg.cameraInvertY.load(std::memory_order_relaxed) ? -1.0f : 1.0f;
-+
-+                // Read smoothed camera pos (0x605C40), offset-from-target (0x605C50), and smoothed yaw (0x605C64)
-+                float camPos[3]{}, camOff[3]{}, camYaw = 0.0f;
-+                std::memcpy(camPos, rdram + 0x00605C40u, 12);
-+                std::memcpy(camOff, rdram + 0x00605C50u, 12);
-+                std::memcpy(&camYaw, rdram + 0x00605C64u, 4);
-+
-+                const float distSq = camOff[0] * camOff[0] + camOff[1] * camOff[1] + camOff[2] * camOff[2];
-+                if (!std::isfinite(distSq) || distSq < 25.0f || distSq > 25000000.0f)
-+                    return;
-+
-+                const float dYaw = rx * invX * sens * dt * 2.35f;
-+                const float c = std::cos(dYaw);
-+                const float s = std::sin(dYaw);
-+                const float targetX = camPos[0] - camOff[0];
-+                const float targetY = camPos[1] - camOff[1];
-+                const float targetZ = camPos[2] - camOff[2];
-+
-+                const float newOffX = camOff[0] * c - camOff[2] * s;
-+                const float newOffZ = camOff[0] * s + camOff[2] * c;
-+                const float horizDist = std::sqrt(newOffX * newOffX + newOffZ * newOffZ);
-+                const float maxY = std::max(80.0f, horizDist * 1.15f);
-+                const float newOffY = std::clamp(camOff[1] + ry * invY * sens * dt * 160.0f, -20.0f, maxY);
-+
-+                const float newPos[3] = {targetX + newOffX, targetY + newOffY, targetZ + newOffZ};
-+                const float newOff[3] = {newOffX, newOffY, newOffZ};
-+                camYaw += dYaw;
-+
-+                std::memcpy(rdram + 0x00350700u, newPos, 12);
-+                std::memcpy(rdram + 0x00605C40u, newPos, 12);
-+                std::memcpy(rdram + 0x00605C50u, newOff, 12);
-+                std::memcpy(rdram + 0x00605C64u, &camYaw, 4);
-+
-+                const uint32_t gp = static_cast<uint32_t>(_mm_extract_epi32(ctx->r[28], 0));
-+                const uint32_t yawGpAddr = (gp + 0x88Cu) & 0x01FFFFFFu;
-+                std::memcpy(rdram + yawGpAddr, &camYaw, 4);
++                }
++                const float u=rel.x/dist,v=rel.z/dist;
++                const float c=std::cos(yaw),sn=std::sin(yaw),cp=std::cos(pitch),sp=std::sin(pitch);
++                auto rotate=[&](V p) {
++                    const float radial=p.x*u+p.z*v;
++                    const float shift=radial*(cp-1.f)-p.y*sp;
++                    const float x=p.x+u*shift,z=p.z+v*shift;
++                    return V{x*c-z*sn,radial*sp+p.y*cp,x*sn+z*c};
++                };
++                auto e=rotate(rel);
++                const float norm=std::sqrt(e.x*e.x+e.y*e.y+e.z*e.z);
++                V b{0.f,up.y<-.5f?-1.f:1.f,0.f},f{-e.x/norm,-e.y/norm,-e.z/norm};
++                V rotation{},zero{};
++                std::memcpy(&rotation,rdram+0x333820,12);
++                std::memcpy(rdram+0x333820,&zero,12);
++                e.x+=pivot.x;e.y+=pivot.y;e.z+=pivot.z;
++                std::memcpy(rdram+0x3338d0,&e,12);
++                std::memcpy(rdram+0x3338e0,&b,12);
++                std::memcpy(rdram+0x3338f0,&f,12);
++                s_origPacSetRenderCamera(rdram,ctx,rt);
++                std::memcpy(rdram+0x333820,&rotation,12);
++                std::memcpy(rdram+0x3338d0,&eye,12);
++                std::memcpy(rdram+0x3338e0,&up,12);
++                std::memcpy(rdram+0x3338f0,&dir,12);
 +            });
 +        }
 +
@@ -8627,7 +8611,7 @@ index 563bcbd..4d85e39 100644
  #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
  #include "ps2_debug_panel.h"
  #endif
-@@ -169,6 +337,15 @@ int main(int argc, char *argv[])
+@@ -169,6 +316,15 @@ int main(int argc, char *argv[])
  #if defined(__ANDROID__)
      redirectStdioToLogcat();
  #endif
@@ -8643,7 +8627,7 @@ index 563bcbd..4d85e39 100644
      setupTerminateLogger();
  
      try
-@@ -213,6 +390,9 @@ int main(int argc, char *argv[])
+@@ -213,6 +369,9 @@ int main(int argc, char *argv[])
                  static_cast<PS2DebugPanel *>(userData)->shutdown();
              },
              &debugPanel);

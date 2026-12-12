@@ -206,6 +206,42 @@ constexpr GLenum kGL_DYNAMIC_DRAW = 0x88E8;
     };
 
     GlProcs g_gl;
+    // Both regular textures and direct video frames are tightly packed CPU RGBA.
+    // Preserve the caller's pixel transfer state, including on early return.
+    struct UploadScope {
+        GLint unit, buffer, row, skipX, skipY, align;
+        UploadScope() {
+            glGetIntegerv(kGL_ACTIVE_TEXTURE, &unit);
+            glGetIntegerv(0x88EF, &buffer); // GL_PIXEL_UNPACK_BUFFER_BINDING
+            glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row);
+            glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &skipX);
+            glGetIntegerv(GL_UNPACK_SKIP_ROWS, &skipY);
+            glGetIntegerv(GL_UNPACK_ALIGNMENT, &align);
+            if (buffer || row || skipX || skipY || align > 4) {
+                static bool reported = false;
+                if (!reported) {
+                    reported = true;
+                    std::fprintf(stderr, "[GS:unpack] restored CPU upload defaults: pbo=%d row=%d skip=%d,%d alignment=%d\n", buffer, row, skipX, skipY, align);
+                }
+            }
+            if (unit != kGL_TEXTURE0) g_gl.glActiveTexture(kGL_TEXTURE0);
+            if (buffer) g_gl.glBindBuffer(0x88EC, 0); // GL_PIXEL_UNPACK_BUFFER
+            if (row) glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+            if (skipX) glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+            if (skipY) glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+            if (align > 4) glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        }
+        ~UploadScope() {
+            if (align > 4) glPixelStorei(GL_UNPACK_ALIGNMENT, align);
+            if (skipY) glPixelStorei(GL_UNPACK_SKIP_ROWS, skipY);
+            if (skipX) glPixelStorei(GL_UNPACK_SKIP_PIXELS, skipX);
+            if (row) glPixelStorei(GL_UNPACK_ROW_LENGTH, row);
+            if (buffer) g_gl.glBindBuffer(0x88EC, buffer);
+            if (unit != kGL_TEXTURE0) g_gl.glActiveTexture(unit);
+        }
+    };
+
+
 
     const char *kVertShaderSrc = R"GLSL(
 #version 330 core
@@ -945,6 +981,8 @@ bool GSGlBackend::ensureGlInitialized()
     g_gl.glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, sizeof(GlVertex), reinterpret_cast<const void *>(offsetof(GlVertex, fog)));
     g_gl.glBindVertexArray(0);
 
+    UploadScope initialUpload;
+    std::fprintf(stderr, "[GS:adapter] %s | %s | %s\n", glGetString(GL_VENDOR), glGetString(GL_RENDERER), glGetString(GL_VERSION));
     glGenTextures(1, &m_whiteTex);
     glBindTexture(GL_TEXTURE_2D, m_whiteTex);
     const uint32_t white = 0xFFFFFFFFu;
@@ -1026,6 +1064,7 @@ GSGlBackend::GlFbo &GSGlBackend::getOrCreateFbo(uint32_t fbp, uint32_t logicalW,
     g_gl.glGenFramebuffers(1, &f.fbo);
     g_gl.glBindFramebuffer(kGL_FRAMEBUFFER, f.fbo);
     m_lastBoundFbo = 0u;
+    m_glCache.valid = false; // FBO initialization changes scissor and write masks.
     m_glCache.boundTex = 0xFFFFFFFFu;
 
     glGenTextures(1, &f.colorTex);
@@ -2142,12 +2181,14 @@ bool GSGlBackend::ExecuteAndGetPresentTexture(const GSPresentationRequest &reque
     if (!ensureGlInitialized())
         return false;
 
+    UploadScope uploadScope;
     std::vector<PendingCmd> cmds;
     {
         std::lock_guard<std::mutex> lock(m_queueMutex);
-        if (m_pendingCmds.empty() && !m_has3dFrameInProgress && (!m_frameCmds.empty() || !m_stageCmds.empty()))
+        // Staging belongs to the producer. Its writes do not take m_queueMutex.
+        // Only consume commands and vertices already committed under that mutex.
+        if (m_pendingCmds.empty() && !m_has3dFrameInProgress && !m_frameCmds.empty())
         {
-            commitStagedAlreadyLocked();
             publishFrameAlreadyLocked();
         }
         cmds.swap(m_pendingCmds);
