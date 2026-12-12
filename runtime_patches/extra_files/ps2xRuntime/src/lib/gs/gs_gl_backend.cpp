@@ -1305,6 +1305,17 @@ uint32_t GSGlBackend::getOrUploadTexture(const GSDrawState &state)
     entry.lastUsedFrame = m_frameCounter;
     if (entry.glTex != 0u && entry.vramGen == curPageGen && entry.settingsGen == curSettingsGen)
     {
+        // TEX1 can change without changing the underlying VRAM or palette.
+        // HD replacements retain their own linear/mipmap policy.
+        if (!entry.hdReplacement && entry.linearFilter != state.linearFilter)
+        {
+            glBindTexture(GL_TEXTURE_2D, entry.glTex);
+            m_glCache.boundTex = entry.glTex;
+            const GLint filter = state.linearFilter ? GL_LINEAR : GL_NEAREST;
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+            entry.linearFilter = state.linearFilter;
+        }
         addTexTotal();
         return entry.glTex;
     }
@@ -1489,6 +1500,8 @@ uint32_t GSGlBackend::getOrUploadTexture(const GSDrawState &state)
     }
 
     entry.vramGen = curPageGen;
+    entry.linearFilter = useLinear;
+    entry.hdReplacement = isHdReplacement;
     entry.settingsGen = curSettingsGen;
 
     // Simple LRU eviction to keep GPU texture memory bounded across long multi-level sessions

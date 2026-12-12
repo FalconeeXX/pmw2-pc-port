@@ -35,6 +35,7 @@ Native Windows PC port of **Pac-Man World 2 (Europe PAL, `SCES_508.88`)**, built
 | 360° camera | Mouse (`F8` lock or hold `Right Click`) |
 
 ## Changelog
+- **v1.2.8** - Fixed stale filtering when a cached PS2 texture switches between nearest and linear sampling. HD replacements keep their existing filtering settings.
 - **v1.2.7** — Fixed mouse orbit when the native camera smoothing vector is zero. Isolated OpenGL texture and video uploads, corrected command queue access and increased gameplay audio buffering slightly.
 - **v1.2.6** — Movie audio follows the video timestamps. Fixed a texture cache issue when a PS2 texture spans multiple VRAM pages.
 - **v1.2.5** — Fixed corrupted/invisible textures (Level 2 *The Bear Basics*: bear, crates; palette/CLUT cache rewrite in the OpenGL renderer), protection against a scratch-buffer upload overwriting graphics palettes, adaptive audio resampling for FMV and gameplay, classic PC keyboard layout and 360° mouse camera.

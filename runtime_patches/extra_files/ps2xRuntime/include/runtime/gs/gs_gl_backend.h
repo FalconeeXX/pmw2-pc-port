@@ -133,6 +133,8 @@ private:
     struct GlTexEntry
     {
         uint32_t glTex = 0;
+        bool linearFilter = false;
+        bool hdReplacement = false;
         uint64_t vramGen = 0;
         uint64_t lastUsedFrame = 0;
         uint32_t uploadedW = 0;
