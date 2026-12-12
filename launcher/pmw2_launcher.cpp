@@ -53,23 +53,20 @@ constexpr int ID_LBL_ISO_STATUS   = 103;
 constexpr int ID_COMBO_RES        = 104;
 constexpr int ID_COMBO_SCALE      = 105;
 constexpr int ID_COMBO_FOV        = 106;
-constexpr int ID_COMBO_AF         = 107;
+constexpr int ID_COMBO_RATE         = 107;
 constexpr int ID_CHK_FULLSCREEN   = 108;
 constexpr int ID_CHK_WIDESCREEN   = 109;
 constexpr int ID_CHK_FXAA         = 110;
 constexpr int ID_CHK_BLOOM        = 111;
 constexpr int ID_CHK_FPS          = 112;
 constexpr int ID_CHK_SKIP_INTRO   = 113;
-constexpr int ID_CHK_HD_TEX       = 114;
-constexpr int ID_CHK_DUMP_TEX     = 115;
 constexpr int ID_CHK_MODS         = 116;
-constexpr int ID_LBL_HD_STATUS    = 117;
 constexpr int ID_PROGRESS         = 118;
 constexpr int ID_LBL_PROGRESS     = 119;
 constexpr int ID_BTN_PLAY         = 120;
 constexpr int ID_BTN_REEXTRACT    = 121;
 constexpr int ID_BTN_MODS_DIR     = 122;
-constexpr int ID_BTN_HD_DIR       = 123;
+constexpr int ID_BTN_LOGS       = 123;
 
 constexpr UINT WM_EXTRACT_PROGRESS = WM_APP + 1;
 constexpr UINT WM_EXTRACT_DONE     = WM_APP + 2;
@@ -85,7 +82,7 @@ static constexpr ResolutionOption kResolutions[] = {
     {L"1280 x 720  (HD)",        1280, 720},
     {L"1600 x 900  (HD+)",       1600, 900},
     {L"1920 x 1080 (Full HD)",   1920, 1080},
-    {L"2560 x 1440 (2K QHD)",    2560, 1440},
+    {L"2560 x 1440 (QHD)",    2560, 1440},
     {L"3840 x 2160 (4K UHD)",    3840, 2160},
 };
 
@@ -103,18 +100,7 @@ static constexpr FovOption kFovOptions[] = {
     {L"Ultra Wide (1.20x)", "1.20", 1.20f},
 };
 
-struct AfOption
-{
-    const wchar_t *label;
-    int value;
-};
-
-static constexpr AfOption kAfOptions[] = {
-    {L"16x (Recommended)", 16},
-    {L"8x",                 8},
-    {L"4x",                 4},
-    {L"Off (1x)",           1},
-};
+constexpr int kFrameRates[] = {30, 50, 60};
 
 struct LauncherConfig
 {
@@ -127,9 +113,9 @@ struct LauncherConfig
     bool showFps = true;
     bool skipIntro = false;
     bool enableMods = true;
-    bool enableHdTextures = false;
-    bool dumpHdTextures = false;
-    int anisotropicFiltering = 1;
+    int targetFps = 60;
+    float bloomIntensity = 0.0f;
+    bool gpuBackend = true;
     bool fxaa = false;
     bool bloom = false;
     float fovScale = 1.0f;
@@ -231,24 +217,6 @@ bool isGameDataReady(const fs::path &baseDir)
            fs::is_directory(gd / "MOVIES", ec);
 }
 
-size_t countHdTextureFiles(const fs::path &baseDir)
-{
-    std::error_code ec;
-    const fs::path hdDir = baseDir / "mods" / "textures" / "hd";
-    if (!fs::exists(hdDir, ec) || !fs::is_directory(hdDir, ec))
-        return 0u;
-    size_t count = 0u;
-    for (const auto &e : fs::recursive_directory_iterator(hdDir, ec))
-    {
-        if (!e.is_regular_file(ec)) continue;
-        std::wstring ext = e.path().extension().wstring();
-        std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
-        if (ext == L".png" || ext == L".dds" || ext == L".tga" || ext == L".bmp")
-            ++count;
-    }
-    return count;
-}
-
 std::string trimStr(std::string s)
 {
     auto isSpace = [](unsigned char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
@@ -319,16 +287,20 @@ void loadConfigs(const fs::path &baseDir, LauncherConfig &cfg)
                 if (k == "width") cfg.width = std::stoi(v);
                 else if (k == "height") cfg.height = std::stoi(v);
                 else if (k == "gpu_scale") cfg.gpuScale = std::clamp(std::stoi(v), 1, 4);
-                else if (k == "fullscreen") cfg.fullscreen = (std::stoi(v) != 0);
-                else if (k == "widescreen_stretch" || k == "true_widescreen") cfg.widescreen = (std::stoi(v) != 0);
-                else if (k == "show_fps") cfg.showFps = (std::stoi(v) != 0);
-                else if (k == "skip_intro_movies") cfg.skipIntro = (std::stoi(v) != 0);
-                else if (k == "enable_mods") cfg.enableMods = (std::stoi(v) != 0);
-                else if (k == "enable_hd_textures") cfg.enableHdTextures = (std::stoi(v) != 0);
-                else if (k == "dump_hd_textures") cfg.dumpHdTextures = (std::stoi(v) != 0);
-                else if (k == "anisotropic_filtering") cfg.anisotropicFiltering = std::clamp(std::stoi(v), 1, 16);
-                else if (k == "fxaa") cfg.fxaa = (std::stoi(v) != 0);
-                else if (k == "bloom") cfg.bloom = (std::stoi(v) != 0);
+                else if (k == "fullscreen") cfg.fullscreen = (v == "1" || v == "true");
+                else if (k == "widescreen_stretch" || k == "true_widescreen") cfg.widescreen = (v == "1" || v == "true");
+                else if (k == "show_fps") cfg.showFps = (v == "1" || v == "true");
+                else if (k == "skip_intro_movies") cfg.skipIntro = (v == "1" || v == "true");
+                else if (k == "enable_mods") cfg.enableMods = (v == "1" || v == "true");
+                else if (k == "target_fps")
+                {
+                    const int fps = std::stoi(v);
+                    cfg.targetFps = fps > 0 ? std::min(fps, 60) : 60;
+                }
+                else if (k == "gpu_backend") cfg.gpuBackend = (v == "1" || v == "true");
+                else if (k == "bloom_intensity") cfg.bloomIntensity = std::stof(v);
+                else if (k == "fxaa") cfg.fxaa = (v == "1" || v == "true");
+                else if (k == "bloom") cfg.bloom = (v == "1" || v == "true");
                 else if (k == "fov_scale") cfg.fovScale = std::clamp(std::stof(v), 0.75f, 1.35f);
             }
             catch (...) {}
@@ -363,6 +335,7 @@ void saveConfigs(const fs::path &baseDir, const LauncherConfig &cfg)
 
     auto setOrAppend = [&](const std::string &key, const std::string &val)
     {
+        bool found = false;
         for (auto &l : lines)
         {
             const std::string t = trimStr(l);
@@ -371,14 +344,17 @@ void saveConfigs(const fs::path &baseDir, const LauncherConfig &cfg)
             if (eq != std::string::npos && trimStr(t.substr(0, eq)) == key)
             {
                 l = key + " = " + val;
-                return;
+                found = true;
             }
         }
-        lines.push_back(key + " = " + val);
+        if (!found) lines.push_back(key + " = " + val);
     };
 
     char fovBuf[32];
-    std::snprintf(fovBuf, sizeof(fovBuf), "%.2f", cfg.fovScale);
+    std::snprintf(fovBuf, sizeof(fovBuf), "%.7g", cfg.fovScale);
+    for (const auto &option : kFovOptions)
+        if (option.value == cfg.fovScale)
+            std::snprintf(fovBuf, sizeof(fovBuf), "%s", option.iniValue);
 
     if (!hasFile)
     {
@@ -388,7 +364,7 @@ void saveConfigs(const fs::path &baseDir, const LauncherConfig &cfg)
             "[display]",
             "width = " + std::to_string(cfg.width),
             "height = " + std::to_string(cfg.height),
-            "target_fps = 60",
+            "target_fps = " + std::to_string(cfg.targetFps),
             "fullscreen = " + std::to_string(cfg.fullscreen ? 1 : 0),
             "widescreen_stretch = " + std::to_string(cfg.widescreen ? 1 : 0),
             "show_fps = " + std::to_string(cfg.showFps ? 1 : 0),
@@ -399,14 +375,14 @@ void saveConfigs(const fs::path &baseDir, const LauncherConfig &cfg)
             "[graphics]",
             "true_widescreen = " + std::to_string(cfg.widescreen ? 1 : 0),
             std::string("fov_scale = ") + fovBuf,
-            "anisotropic_filtering = " + std::to_string(cfg.anisotropicFiltering),
-            "enable_mipmaps = 1",
+            "anisotropic_filtering = 1",
+            "enable_mipmaps = 0",
             "fxaa = " + std::to_string(cfg.fxaa ? 1 : 0),
             "bloom = " + std::to_string(cfg.bloom ? 1 : 0),
-            "bloom_intensity = 0.26",
-            "vibrance = 0.12",
-            "enable_hd_textures = " + std::to_string(cfg.enableHdTextures ? 1 : 0),
-            "dump_hd_textures = " + std::to_string(cfg.dumpHdTextures ? 1 : 0),
+            cfg.bloom ? "bloom_intensity = 0.26" : "bloom_intensity = 0.00",
+            "vibrance = 0.00",
+            "enable_hd_textures = 0",
+            "dump_hd_textures = 0",
             "",
             "[modding]",
             "enable_mods = " + std::to_string(cfg.enableMods ? 1 : 0),
@@ -423,13 +399,12 @@ void saveConfigs(const fs::path &baseDir, const LauncherConfig &cfg)
         setOrAppend("widescreen_stretch", std::to_string(cfg.widescreen ? 1 : 0));
         setOrAppend("true_widescreen", std::to_string(cfg.widescreen ? 1 : 0));
         setOrAppend("fov_scale", fovBuf);
-        setOrAppend("anisotropic_filtering", std::to_string(cfg.anisotropicFiltering));
+        setOrAppend("target_fps", std::to_string(cfg.targetFps));
         setOrAppend("fxaa", std::to_string(cfg.fxaa ? 1 : 0));
         setOrAppend("bloom", std::to_string(cfg.bloom ? 1 : 0));
-        setOrAppend("enable_hd_textures", std::to_string(cfg.enableHdTextures ? 1 : 0));
-        setOrAppend("dump_hd_textures", std::to_string(cfg.dumpHdTextures ? 1 : 0));
+        if (cfg.bloom && !(cfg.bloomIntensity > 0.001f))
+            setOrAppend("bloom_intensity", "0.26");
         setOrAppend("show_fps", std::to_string(cfg.showFps ? 1 : 0));
-        setOrAppend("gpu_backend", "1");
         setOrAppend("gpu_scale", std::to_string(cfg.gpuScale));
         setOrAppend("enable_mods", std::to_string(cfg.enableMods ? 1 : 0));
         setOrAppend("skip_intro_movies", std::to_string(cfg.skipIntro ? 1 : 0));
@@ -460,9 +435,9 @@ void readUiToConfig(HWND hwnd, LauncherConfig &cfg)
     if (fovIdx >= 0 && fovIdx < static_cast<int>(std::size(kFovOptions)))
         cfg.fovScale = kFovOptions[fovIdx].value;
 
-    const int afIdx = static_cast<int>(SendDlgItemMessageW(hwnd, ID_COMBO_AF, CB_GETCURSEL, 0, 0));
-    if (afIdx >= 0 && afIdx < static_cast<int>(std::size(kAfOptions)))
-        cfg.anisotropicFiltering = kAfOptions[afIdx].value;
+    const int fpsIdx = static_cast<int>(SendDlgItemMessageW(hwnd, ID_COMBO_RATE, CB_GETCURSEL, 0, 0));
+    if (fpsIdx >= 0 && fpsIdx < static_cast<int>(std::size(kFrameRates)))
+        cfg.targetFps = kFrameRates[fpsIdx];
 
     cfg.fullscreen       = (IsDlgButtonChecked(hwnd, ID_CHK_FULLSCREEN) == BST_CHECKED);
     cfg.widescreen       = (IsDlgButtonChecked(hwnd, ID_CHK_WIDESCREEN) == BST_CHECKED);
@@ -470,20 +445,7 @@ void readUiToConfig(HWND hwnd, LauncherConfig &cfg)
     cfg.bloom            = (IsDlgButtonChecked(hwnd, ID_CHK_BLOOM) == BST_CHECKED);
     cfg.showFps          = (IsDlgButtonChecked(hwnd, ID_CHK_FPS) == BST_CHECKED);
     cfg.skipIntro        = (IsDlgButtonChecked(hwnd, ID_CHK_SKIP_INTRO) == BST_CHECKED);
-    cfg.enableHdTextures = (IsDlgButtonChecked(hwnd, ID_CHK_HD_TEX) == BST_CHECKED);
-    cfg.dumpHdTextures   = (IsDlgButtonChecked(hwnd, ID_CHK_DUMP_TEX) == BST_CHECKED);
     cfg.enableMods       = (IsDlgButtonChecked(hwnd, ID_CHK_MODS) == BST_CHECKED);
-}
-
-void refreshHdStatus(HWND hwnd)
-{
-    const size_t n = countHdTextureFiles(g_app.baseDir);
-    std::wstringstream ss;
-    if (n > 0)
-        ss << L"HD Pack: " << n << L" texture(s) ready";
-    else
-        ss << L"HD Pack: empty (drop PNGs in mods\\textures\\hd)";
-    SetDlgItemTextW(hwnd, ID_LBL_HD_STATUS, ss.str().c_str());
 }
 
 void refreshIsoStatus(HWND hwnd)
@@ -495,7 +457,7 @@ void refreshIsoStatus(HWND hwnd)
         g_app.isoValid = false;
         g_app.isoStatusState = ready ? 1 : 0;
         SetDlgItemTextW(hwnd, ID_LBL_ISO_STATUS,
-            ready ? L"game_data ready — full audio & gameplay enabled! (ISO optional)"
+            ready ? L"Game files found. You can play without selecting an ISO."
                   : L"Select your Pac-Man World 2 (Europe PAL, SCES_508.88) PS2 ISO.");
     }
     else
@@ -745,7 +707,7 @@ void drawPacManBannerArt(HDC hdc)
     SelectObject(hdc, g_app.fontUi);
     SetTextColor(hdc, kColSubText);
     RECT subRc{116, 54, 580, 82};
-    DrawTextW(hdc, L"Native PC Port Launcher  \x2022  OpenGL 3.3 HD Remaster", -1, &subRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(hdc, L"Native PC Port Launcher  \x2022  Europe PAL  (50 Hz)", -1, &subRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     SelectObject(hdc, oldFont);
 }
 
@@ -897,16 +859,21 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return h;
         };
 
-        mkLabel(L"Resolution:", 40, 286, 102);
+        mkLabel(L"Window:", 40, 286, 102);
         HWND hComboRes = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
             146, 282, 232, 200, hwnd, reinterpret_cast<HMENU>(ID_COMBO_RES), nullptr, nullptr);
         applyFont(hComboRes, g_app.fontUi);
-        int selectedRes = 2;
+        int selectedRes = -1;
         for (int i = 0; i < static_cast<int>(std::size(kResolutions)); ++i)
         {
             SendMessageW(hComboRes, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(kResolutions[i].label));
             if (kResolutions[i].width == g_app.cfg.width && kResolutions[i].height == g_app.cfg.height)
                 selectedRes = i;
+        }
+        if (selectedRes < 0)
+        {
+            const auto custom = std::to_wstring(g_app.cfg.width) + L" x " + std::to_wstring(g_app.cfg.height) + L" (custom)";
+            selectedRes = static_cast<int>(SendMessageW(hComboRes, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(custom.c_str())));
         }
         SendMessageW(hComboRes, CB_SETCURSEL, selectedRes, 0);
 
@@ -914,12 +881,12 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         HWND hComboScale = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
             506, 282, 274, 200, hwnd, reinterpret_cast<HMENU>(ID_COMBO_SCALE), nullptr, nullptr);
         applyFont(hComboScale, g_app.fontUi);
-        const wchar_t *scales[] = {L"1x (PS2 Native)", L"2x (HD Recommended)", L"3x (2K Sharp)", L"4x (4K Ultra)"};
+        const wchar_t *scales[] = {L"1x (Native)", L"2x (Default)", L"3x", L"4x"};
         for (auto *sc : scales)
             SendMessageW(hComboScale, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(sc));
         SendMessageW(hComboScale, CB_SETCURSEL, std::clamp(g_app.cfg.gpuScale - 1, 0, 3), 0);
 
-        mkLabel(L"Camera FOV:", 40, 326, 102);
+        mkLabel(L"FOV:", 40, 326, 102);
         HWND hComboFov = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
             146, 322, 232, 200, hwnd, reinterpret_cast<HMENU>(ID_COMBO_FOV), nullptr, nullptr);
         applyFont(hComboFov, g_app.fontUi);
@@ -931,20 +898,29 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             const float d = std::fabs(kFovOptions[i].value - g_app.cfg.fovScale);
             if (d < bestDiff) { bestDiff = d; selectedFov = i; }
         }
+        if (bestDiff > 0.0001f)
+        {
+            std::wostringstream text;
+            text << g_app.cfg.fovScale << L"x (custom)";
+            const auto custom = text.str();
+            selectedFov = static_cast<int>(SendMessageW(hComboFov, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(custom.c_str())));
+        }
         SendMessageW(hComboFov, CB_SETCURSEL, selectedFov, 0);
 
-        mkLabel(L"Anisotropic:", 408, 326, 94);
-        HWND hComboAf = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-            506, 322, 274, 200, hwnd, reinterpret_cast<HMENU>(ID_COMBO_AF), nullptr, nullptr);
-        applyFont(hComboAf, g_app.fontUi);
-        int selectedAf = 0;
-        for (int i = 0; i < static_cast<int>(std::size(kAfOptions)); ++i)
+        mkLabel(L"FPS limit:", 408, 326, 94);
+        HWND rate = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
+            506, 322, 274, 200, hwnd, reinterpret_cast<HMENU>(ID_COMBO_RATE), nullptr, nullptr);
+        applyFont(rate, g_app.fontUi);
+        auto addRate = [&](int fps)
         {
-            SendMessageW(hComboAf, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(kAfOptions[i].label));
-            if (kAfOptions[i].value == g_app.cfg.anisotropicFiltering)
-                selectedAf = i;
-        }
-        SendMessageW(hComboAf, CB_SETCURSEL, selectedAf, 0);
+            const auto label = std::to_wstring(fps) + (fps == 60 ? L" FPS (Default)" : L" FPS");
+            const auto idx = SendMessageW(rate, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+            if (fps == g_app.cfg.targetFps)
+                SendMessageW(rate, CB_SETCURSEL, idx, 0);
+        };
+        for (int fps : kFrameRates) addRate(fps);
+        if (SendMessageW(rate, CB_GETCURSEL, 0, 0) == CB_ERR) addRate(g_app.cfg.targetFps);
+        EnableWindow(hComboScale, g_app.cfg.gpuBackend);
 
         auto mkChk = [&](const wchar_t *text, int id, int x, int y, int w, bool checked, bool bold = false)
         {
@@ -957,22 +933,15 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         };
 
         mkChk(L"Fullscreen (F11)",           ID_CHK_FULLSCREEN, 40,  364, 175, g_app.cfg.fullscreen);
-        mkChk(L"True 16:9 Widescreen (F9)",  ID_CHK_WIDESCREEN, 224, 364, 236, g_app.cfg.widescreen);
+        mkChk(L"Widescreen (F9)",  ID_CHK_WIDESCREEN, 224, 364, 236, g_app.cfg.widescreen);
         mkChk(L"FXAA Anti-Aliasing",         ID_CHK_FXAA,       472, 364, 174, g_app.cfg.fxaa);
-        mkChk(L"Bloom Glow",                 ID_CHK_BLOOM,      652, 364, 130, g_app.cfg.bloom);
+        mkChk(L"Bloom",                 ID_CHK_BLOOM,      652, 364, 130, g_app.cfg.bloom);
         mkChk(L"Show FPS Counter (F10)",     ID_CHK_FPS,        40,  394, 230, g_app.cfg.showFps);
         mkChk(L"Skip Intro Movies",          ID_CHK_SKIP_INTRO, 280, 394, 210, g_app.cfg.skipIntro);
 
-        // Card 3: HD Texture Pack & Modding (y=442..554)
-        mkChk(L"Enable HD Texture Pack (./mods/textures/hd/)", ID_CHK_HD_TEX, 40, 480, 390, g_app.cfg.enableHdTextures, true);
-
-        HWND hHdStat = CreateWindowW(L"STATIC", L"",
-            WS_CHILD | WS_VISIBLE | SS_RIGHT | SS_ENDELLIPSIS,
-            436, 482, 344, 24, hwnd, reinterpret_cast<HMENU>(ID_LBL_HD_STATUS), nullptr, nullptr);
-        applyFont(hHdStat, g_app.fontUi);
-
-        mkChk(L"Enable Custom Mods (./mods/)",                  ID_CHK_MODS,     40,  514, 280, g_app.cfg.enableMods);
-        mkChk(L"Dump Original Textures (for pack creators)",    ID_CHK_DUMP_TEX, 336, 514, 420, g_app.cfg.dumpHdTextures);
+        mkChk(L"Load user mods", ID_CHK_MODS, 510, 394, 260, g_app.cfg.enableMods);
+        mkLabel(L"Hold the right mouse button to look around. Press F8 to toggle mouse look.", 40, 481, 735);
+        mkLabel(L"F9   Aspect ratio         F10   FPS overlay         F11   Fullscreen         F12   Screenshot", 40, 514, 735);
 
         // Progress bar + status
         HWND hProg = CreateWindowExW(0, PROGRESS_CLASSW, nullptr, WS_CHILD | WS_VISIBLE | PBS_SMOOTH,
@@ -995,12 +964,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return b;
         };
 
-        mkBtn(L"HD Textures",          ID_BTN_HD_DIR,    24,  622, 136, 42);
+        mkBtn(L"Logs",          ID_BTN_LOGS,    24,  622, 136, 42);
         mkBtn(L"Mods Folder",          ID_BTN_MODS_DIR,  170, 622, 136, 42);
         mkBtn(L"Re-extract ISO",       ID_BTN_REEXTRACT, 316, 622, 146, 42);
         mkBtn(L"PLAY PAC-MAN WORLD 2", ID_BTN_PLAY,      516, 618, 280, 48);
 
-        refreshHdStatus(hwnd);
         refreshIsoStatus(hwnd);
         return 0;
     }
@@ -1015,8 +983,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
         drawPacManBannerArt(hdc);
         drawCard(hdc, 24, 118, 772, 112, L"PS2 DISC IMAGE (EUROPE PAL — SCES_508.88)");
-        drawCard(hdc, 24, 244, 772, 184, L"DISPLAY & GRAPHICS (OPENGL 3.3)");
-        drawCard(hdc, 24, 442, 772, 112, L"HD TEXTURE PACK & MODDING");
+        drawCard(hdc, 24, 244, 772, 184, g_app.cfg.gpuBackend ? L"DISPLAY & GRAPHICS  -  OPENGL" : L"DISPLAY & GRAPHICS  -  SOFTWARE");
+        drawCard(hdc, 24, 442, 772, 112, L"IN-GAME CONTROLS");
 
         EndPaint(hwnd, &ps);
         return 0;
@@ -1049,14 +1017,6 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (id == ID_LBL_ISO_STATUS)
         {
             SetTextColor(hdc, g_app.isoStatusState == 1 ? kColOk : (g_app.isoStatusState == 2 ? kColErr : kColWarn));
-        }
-        else if (id == ID_LBL_HD_STATUS)
-        {
-            SetTextColor(hdc, countHdTextureFiles(g_app.baseDir) > 0 ? kColOk : kColSubText);
-        }
-        else if (id == ID_CHK_HD_TEX)
-        {
-            SetTextColor(hdc, kColGold);
         }
         else
         {
@@ -1091,13 +1051,12 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             browseIso(hwnd);
             return 0;
 
-        case ID_BTN_HD_DIR:
+        case ID_BTN_LOGS:
         {
-            const fs::path hdDir = g_app.baseDir / "mods" / "textures" / "hd";
+            const fs::path logs = g_app.baseDir / "logs";
             std::error_code ec;
-            fs::create_directories(hdDir, ec);
-            ShellExecuteW(hwnd, L"open", hdDir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-            refreshHdStatus(hwnd);
+            fs::create_directories(logs, ec);
+            ShellExecuteW(hwnd, L"open", logs.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             return 0;
         }
 

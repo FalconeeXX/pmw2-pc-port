@@ -8,8 +8,15 @@
       "id": "game",
       "label": "Your disc image (.iso) of the Europe PAL PlayStation 2 release (SCES-50888), or its extracted folder containing SCES_508.88.",
       "formats": [
-        { "type": "file", "extensions": ["iso"] },
-        { "type": "folder" }
+        {
+          "type": "file",
+          "extensions": [
+            "iso"
+          ]
+        },
+        {
+          "type": "folder"
+        }
       ],
       "check": {
         "iso9660": "SCES_508.88",
@@ -17,11 +24,16 @@
       },
       "extract": "iso9660",
       "into": "game_data",
-      "contains": ["SCES_508.88", "LEVELS"]
+      "contains": [
+        "SCES_508.88",
+        "LEVELS"
+      ]
     }
   ],
   "start": {
-    "program": ["PMW2_Launcher.exe"],
+    "program": [
+      "PMW2_Launcher.exe"
+    ],
     "args": []
   },
   "config": [
@@ -29,7 +41,9 @@
       "id": "main",
       "format": "ini",
       "file": [
-        { "path": "{install}/pmw2_config.ini" }
+        {
+          "path": "{install}/pmw2_config.ini"
+        }
       ],
       "ensure": {
         "target_fps": "60",
@@ -65,13 +79,19 @@
   ],
   "folders": {
     "saves": [
-      { "path": "{install}/mc0" }
+      {
+        "path": "{install}/mc0"
+      }
     ],
     "logs": [
-      { "path": "{install}/logs" }
+      {
+        "path": "{install}/logs"
+      }
     ],
     "mods": [
-      { "path": "{install}/mods" }
+      {
+        "path": "{install}/mods"
+      }
     ]
   },
   "settings": [
@@ -84,7 +104,9 @@
         { "label": "Windowed", "set": { "fullscreen": "0" } },
         { "label": "Fullscreen", "set": { "fullscreen": "1" } }
       ],
-      "defaults": { "fullscreen": "0" }
+      "defaults": {
+        "fullscreen": "0"
+      }
     },
     {
       "id": "window_size",
@@ -95,33 +117,63 @@
         { "label": "1280 x 720", "set": { "width": "1280", "height": "720" } },
         { "label": "1600 x 900", "set": { "width": "1600", "height": "900" } },
         { "label": "1920 x 1080", "set": { "width": "1920", "height": "1080" } },
-        { "label": "2560 x 1440", "set": { "width": "2560", "height": "1440" } }
+        { "label": "2560 x 1440", "set": { "width": "2560", "height": "1440" } },
+        { "label": "3840 x 2160", "set": { "width": "3840", "height": "2160" } }
       ],
-      "defaults": { "width": "1920", "height": "1080", "fullscreen": "0" },
-      "when": { "fullscreen": "0" }
+      "defaults": {
+        "width": "1920",
+        "height": "1080",
+        "fullscreen": "0"
+      },
+      "when": {
+        "fullscreen": "0"
+      }
+    },
+    {
+      "id": "fps_limit",
+      "label": "FPS limit",
+      "group": "Display",
+      "help": "Display frame rate limit. The PAL game runs at 50 Hz.",
+      "choices": [
+        { "label": "30 FPS", "set": { "target_fps": "30" } },
+        { "label": "50 FPS", "set": { "target_fps": "50" } },
+        { "label": "60 FPS", "set": { "target_fps": "60" } }
+      ],
+      "defaults": {
+        "target_fps": "60"
+      }
     },
     {
       "id": "resolution",
-      "label": "Internal 3D resolution",
+      "label": "3D render scale",
       "group": "Display",
-      "help": "Internal OpenGL 3.3 render scale. 2x HD is crisp and fast; 3x renders at native 2K.",
+      "help": "Multiplies the internal rendering resolution. Window size is set separately.",
       "choices": [
-        { "label": "1x (PS2 512x448)", "set": { "gpu_scale": "1" } },
-        { "label": "2x HD", "set": { "gpu_scale": "2" } },
-        { "label": "3x 2K", "set": { "gpu_scale": "3" } }
+        { "label": "1x (Native)", "set": { "gpu_scale": "1" } },
+        { "label": "2x (Default)", "set": { "gpu_scale": "2" } },
+        { "label": "3x", "set": { "gpu_scale": "3" } },
+        { "label": "4x", "set": { "gpu_scale": "4" } }
       ],
-      "defaults": { "gpu_scale": "2" }
+      "defaults": {
+        "gpu_scale": "2"
+      },
+      "when": {
+        "gpu_backend": "1"
+      }
     },
     {
       "id": "aspect",
       "label": "Aspect ratio",
       "group": "Display",
-      "help": "True 16:9 Hor+ uses the engine's native widescreen projection and proportional HUD (also toggleable in-game with F9).",
+      "help": "Use the widescreen camera and fill the window, or preserve the source aspect ratio. Press F9 to switch in game.",
       "choices": [
-        { "label": "True 16:9 Widescreen (Hor+)", "set": { "widescreen_stretch": "1", "true_widescreen": "1" } },
-        { "label": "4:3 Original", "set": { "widescreen_stretch": "0", "true_widescreen": "0" } }
+        { "label": "16:9 widescreen", "set": { "widescreen_stretch": "1", "true_widescreen": "1" } },
+        { "label": "Original aspect ratio", "set": { "widescreen_stretch": "0", "true_widescreen": "0" } }
       ],
-      "defaults": { "widescreen_stretch": "1", "true_widescreen": "1" }
+      "defaults": {
+        "widescreen_stretch": "1",
+        "true_widescreen": "1"
+      }
     },
     {
       "id": "fov",
@@ -134,18 +186,25 @@
         { "label": "Wide (1.10x)", "set": { "fov_scale": "1.10" } },
         { "label": "Ultra Wide (1.20x)", "set": { "fov_scale": "1.20" } }
       ],
-      "defaults": { "fov_scale": "1.0" }
+      "defaults": {
+        "fov_scale": "1.0"
+      }
     },
     {
       "id": "filter",
-      "label": "Texture filter",
+      "label": "Software output filter",
       "group": "Display",
-      "help": "Bilinear smooths pixels; Sharp keeps crisp nearest-neighbor edges.",
+      "help": "Smooth or sharpen the software framebuffer when it is scaled to the window.",
       "choices": [
         { "label": "Bilinear", "set": { "bilinear_filter": "1" } },
         { "label": "Sharp", "set": { "bilinear_filter": "0" } }
       ],
-      "defaults": { "bilinear_filter": "1" }
+      "defaults": {
+        "bilinear_filter": "1"
+      },
+      "when": {
+        "gpu_backend": "0"
+      }
     },
     {
       "id": "fps",
@@ -156,7 +215,9 @@
         { "label": "On", "set": { "show_fps": "1" } },
         { "label": "Off", "set": { "show_fps": "0" } }
       ],
-      "defaults": { "show_fps": "1" }
+      "defaults": {
+        "show_fps": "1"
+      }
     },
     {
       "id": "intro",
@@ -167,18 +228,22 @@
         { "label": "Play them", "set": { "skip_intro_movies": "0" } },
         { "label": "Skip them", "set": { "skip_intro_movies": "1" } }
       ],
-      "defaults": { "skip_intro_movies": "0" }
+      "defaults": {
+        "skip_intro_movies": "0"
+      }
     },
     {
       "id": "mods_enabled",
-      "label": "Custom mods",
+      "label": "Load user mods",
       "group": "Gameplay",
-      "help": "Load loose asset overrides and custom levels from the mods folder.",
+      "help": "Loads your own files from the mods folder. No custom levels are included.",
       "choices": [
         { "label": "Enabled", "set": { "enable_mods": "1" } },
         { "label": "Disabled", "set": { "enable_mods": "0" } }
       ],
-      "defaults": { "enable_mods": "1" }
+      "defaults": {
+        "enable_mods": "1"
+      }
     },
     {
       "id": "renderer",
@@ -190,7 +255,9 @@
         { "label": "OpenGL 3.3 GPU", "set": { "gpu_backend": "1" } },
         { "label": "Software CPU", "set": { "gpu_backend": "0" } }
       ],
-      "defaults": { "gpu_backend": "1" }
+      "defaults": {
+        "gpu_backend": "1"
+      }
     }
   ],
   "actions": [
