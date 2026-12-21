@@ -5145,7 +5145,7 @@ index 8590f14..0b6fd57 100644
 +#endif
 +}
 diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
-index e60e0ba..f9cdbf1 100644
+index e60e0ba..2e1ef65 100644
 --- a/ps2xRuntime/src/lib/ps2_runtime.cpp
 +++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
 @@ -6,6 +6,7 @@
@@ -5674,7 +5674,7 @@ index e60e0ba..f9cdbf1 100644
                                                 << " activeThreads=" << eeSnapshot.threads.size()
                                                 << " dma=" << curDma
                                                 << " gif=" << curGif
-@@ -2541,7 +2885,95 @@ void PS2Runtime::run()
+@@ -2541,7 +2885,99 @@ void PS2Runtime::run()
          });
          uint32_t presentWidth = FB_WIDTH;
          uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
@@ -5683,6 +5683,7 @@ index e60e0ba..f9cdbf1 100644
 +        bool flipY = false;
 +        uint32_t glTexW = 0, glTexH = 0, glSrcW = 0, glSrcH = 0;
 +
++        const uint64_t beforeUpdates = glBackendPtr ? glBackendPtr->PresentedUpdates() : 0;
 +        if (glBackendPtr != nullptr)
 +        {
 +            const uint64_t currentTick = m_eeScheduler->currentVSyncTick();
@@ -5695,6 +5696,7 @@ index e60e0ba..f9cdbf1 100644
 +            {
 +                static auto s_lastReport = std::chrono::steady_clock::now();
 +                static uint64_t s_lastTick = currentTick;
++                static uint64_t lastUpdates = beforeUpdates;
 +                static uint32_t s_hostFrames = 0u;
 +                static uint64_t s_lastUnderruns = 0u;
 +                static uint64_t s_lastAudioDrops = 0u;
@@ -5708,14 +5710,16 @@ index e60e0ba..f9cdbf1 100644
 +                    const uint64_t audioDrops = spu2AudioLatencyDroppedFrames();
 +                    const uint64_t pushed = spu2AudioPushedFrames();
 +                    std::fprintf(stderr,
-+                                 "[perf:gpu] vsync=%llu guest_vps=%.1f host_fps=%.1f audio_rate=%.0f audio_underruns=+%llu audio_dropped_frames=+%llu\n",
++                                 "[perf:gpu] vsync=%llu guest_vps=%.1f host_fps=%.1f fresh_fps=%.1f audio_rate=%.0f audio_underruns=+%llu audio_dropped_frames=+%llu\n",
 +                                 static_cast<unsigned long long>(currentTick),
 +                                 static_cast<double>(currentTick - s_lastTick) / elapsed,
 +                                 static_cast<double>(s_hostFrames) / elapsed,
++                                 static_cast<double>(beforeUpdates - lastUpdates) / elapsed,
 +                                 static_cast<double>(pushed - s_lastPushed) / elapsed,
 +                                 static_cast<unsigned long long>(underruns - s_lastUnderruns),
 +                                 static_cast<unsigned long long>(audioDrops - s_lastAudioDrops));
 +                    s_lastReport = now;
++                    lastUpdates = beforeUpdates;
 +                    s_lastTick = currentTick;
 +                    s_hostFrames = 0u;
 +                    s_lastUnderruns = underruns;
@@ -5771,7 +5775,7 @@ index e60e0ba..f9cdbf1 100644
  
          BeginDrawing();
          ClearBackground(BLACK);
-@@ -2549,20 +2981,162 @@ void PS2Runtime::run()
+@@ -2549,20 +2985,173 @@ void PS2Runtime::run()
          const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
          const float screenWidth = static_cast<float>(GetScreenWidth());
          const float screenHeight = static_cast<float>(GetScreenHeight());
@@ -5838,14 +5842,20 @@ index e60e0ba..f9cdbf1 100644
 +        rlEnableColorBlend();
 +        static auto s_hudLastTime = std::chrono::steady_clock::now();
 +        static uint64_t s_hudLastVsync = m_memory.gs().vsyncTick.load(std::memory_order_relaxed);
-+        static double s_hudGuestHz = 50.0;
++        static double s_hudGuestHz = 0.0, freshRate = 0.0, windowRate = 0.0;
++        static unsigned samples = 0, fresh = 0;
++        ++samples;
++        if (glBackendPtr && glBackendPtr->PresentedUpdates() != beforeUpdates) ++fresh;
 +        {
 +            const auto hudNow = std::chrono::steady_clock::now();
 +            const double hudElapsed = std::chrono::duration<double>(hudNow - s_hudLastTime).count();
-+            if (hudElapsed >= 0.5)
++            if (hudElapsed >= 1.0)
 +            {
 +                const uint64_t curVsync = m_memory.gs().vsyncTick.load(std::memory_order_relaxed);
 +                s_hudGuestHz = static_cast<double>(curVsync - s_hudLastVsync) / hudElapsed;
++                windowRate = samples / hudElapsed;
++                freshRate = fresh / hudElapsed;
++                fresh = samples = 0;
 +                s_hudLastVsync = curVsync;
 +                s_hudLastTime = hudNow;
 +            }
@@ -5863,9 +5873,14 @@ index e60e0ba..f9cdbf1 100644
 +                               : (gameFps >= 36) ? Color{255, 220, 40, 255}
 +                                                 : Color{255, 90, 90, 255};
 +            char hudBuf[192];
-+            std::snprintf(hudBuf, sizeof(hudBuf), "PMW2 Native PC | %dx%d | Game: %d/50 Hz | Display: %d FPS | F8:Mouse F9:Aspect F10:HUD F11:FS",
-+                          GetScreenWidth(), GetScreenHeight(), gameFps, GetFPS());
-+            DrawRectangle(8, 8, 820, 28, Color{0, 0, 0, 175});
++            char rendered[40]{};
++            if (glBackendPtr)
++                std::snprintf(rendered, sizeof(rendered), "Render %.0f FPS | ", freshRate);
++            std::snprintf(hudBuf, sizeof(hudBuf), "%sGame %d/50 Hz | Window %.0f/s | %dx%d | F8:Mouse F9:Aspect F10:HUD F11:FS",
++                          rendered, gameFps, windowRate, GetScreenWidth(), GetScreenHeight());
++            if (MeasureText(hudBuf, 16) + 32 > GetScreenWidth())
++                std::snprintf(hudBuf, sizeof(hudBuf), "%sGame %d/50 Hz | Window %.0f/s", rendered, gameFps, windowRate);
++            DrawRectangle(8, 8, MeasureText(hudBuf, 16) + 16, 28, Color{0, 0, 0, 175});
 +            DrawText(hudBuf, 16, 14, 16, hudCol);
 +        }
 +        {
@@ -5944,7 +5959,7 @@ index e60e0ba..f9cdbf1 100644
          EndDrawing();
  
          if (WindowShouldClose())
-@@ -2579,11 +3153,16 @@ void PS2Runtime::run()
+@@ -2579,11 +3168,16 @@ void PS2Runtime::run()
          gameThread.join();
      }
  

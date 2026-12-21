@@ -441,6 +441,13 @@ void main()
                                 a.context.tex0.cbp == b.context.tex0.cbp &&
                                 a.context.tex0.cpsm == b.context.tex0.cpsm &&
                                 a.context.tex0.csa == b.context.tex0.csa &&
+                                a.context.tex0.csm == b.context.tex0.csm &&
+                                a.texclut.cbw == b.texclut.cbw &&
+                                a.texclut.cou == b.texclut.cou &&
+                                a.texclut.cov == b.texclut.cov &&
+                                a.texa.ta0 == b.texa.ta0 &&
+                                a.texa.ta1 == b.texa.ta1 &&
+                                a.texa.aem == b.texa.aem &&
                                 a.context.clamp == b.context.clamp &&
                                 a.textureWidth == b.textureWidth &&
                                 a.textureHeight == b.textureHeight &&
@@ -457,7 +464,7 @@ GSGlBackend::GSGlBackend(uint32_t internalScale)
     m_stageVerts.reserve(4096u);
     m_pendingCmds.reserve(4096u);
     m_pendingVerts.reserve(32768u);
-    m_batchVerts.reserve(8192u);
+    m_execCmds.reserve(4096u);
 }
 
 GSGlBackend::~GSGlBackend()
@@ -1539,6 +1546,7 @@ void GSGlBackend::flushVertexBatch(const GlVertex *verts, uint32_t vertCount)
     const uint32_t fbwPx = std::max<uint32_t>(ctx.frame.fbw, 1u) * 64u;
     const uint32_t fbhPx = std::max<uint32_t>(static_cast<uint32_t>(ctx.scissor.y1) + 1u, 512u);
     GlFbo &fbo = getOrCreateFbo(ctx.frame.fbp, fbwPx, fbhPx);
+    fbo.drawSerial = m_frameCounter;
     fbo.lastDrawGen = m_vramGen;
     fbo.hasContent = true;
 
@@ -2046,18 +2054,24 @@ void GSGlBackend::executeCommandList(std::vector<PendingCmd> &cmds)
             }
 
             const auto &scratchTransfer = m_activeTransfer;
+            // The 128x416 target in MAZE2AE spans blocks 0x3800-0x3b3f,
+            // overlapping the indexed ghost textures and their palettes.
+            // MAZE1BE and TREES3E use 128x64 and 128x96. Keep these transfers
+            // on the isolated 128x224 backing, never in the CPU texture copy.
+            const uint32_t scratchRows = scratchTransfer.trxreg.rrh;
             if (scratchTransfer.direction == 0u && scratchTransfer.bitbltbuf.dbp == kPmw2ScratchBlock &&
                 scratchTransfer.bitbltbuf.dbw == 2u && scratchTransfer.bitbltbuf.dpsm == GS_PSM_CT32 &&
                 scratchTransfer.trxpos.dsax == 0u && scratchTransfer.trxpos.dsay == 0u &&
-                scratchTransfer.trxreg.rrw == 128u && scratchTransfer.trxreg.rrh == 224u &&
-                cmd.uploadBytes.size() == 128u * 224u * 4u)
+                scratchTransfer.trxreg.rrw == 128u &&
+                (scratchRows == 64u || scratchRows == 96u || scratchRows == 224u || scratchRows == 416u) &&
+                cmd.uploadBytes.size() == 128u * scratchRows * 4u)
             {
                 if (g_pmw2Scratch.owner != this || g_pmw2Scratch.generation == 0u)
                     g_pmw2Scratch.data.assign(GSMem::MEMORY_SIZE, 0u);
                 uint32_t column = 0u, row = 0u;
                 GSMem::UploadLinearRect(g_pmw2Scratch.data.data(), kPmw2ScratchBlock, 2u,
                                         GS_PSM_CT32, 0u, 0u, 128u, column, row,
-                                        cmd.uploadBytes.data(), 128u * 224u);
+                                        cmd.uploadBytes.data(), 128u * scratchRows);
                 g_pmw2Scratch.owner = this;
                 g_pmw2Scratch.generation = ++m_vramGen;
                 if (auto it = m_fbos.find(kPmw2ScratchBlock / 32u); it != m_fbos.end())
@@ -2141,6 +2155,7 @@ void GSGlBackend::executeCommandList(std::vector<PendingCmd> &cmds)
             const uint32_t fbwPx = std::max<uint32_t>(ctx.frame.fbw, 1u) * 64u;
             const uint32_t fbhPx = std::max<uint32_t>(static_cast<uint32_t>(ctx.scissor.y1) + 1u, 512u);
             GlFbo &fbo = getOrCreateFbo(ctx.frame.fbp, fbwPx, fbhPx);
+            fbo.drawSerial = m_frameCounter;
             fbo.lastDrawGen = m_vramGen;
             fbo.hasContent = true;
             g_gl.glBindFramebuffer(kGL_FRAMEBUFFER, fbo.fbo);
@@ -2195,7 +2210,10 @@ bool GSGlBackend::ExecuteAndGetPresentTexture(const GSPresentationRequest &reque
         return false;
 
     UploadScope uploadScope;
-    std::vector<PendingCmd> cmds;
+    // Clear on the render thread, outside the queue lock. Recycle capacity
+    // through pending/frame swaps instead of freeing the command list every present.
+    auto &cmds = m_execCmds;
+    cmds.clear();
     {
         std::lock_guard<std::mutex> lock(m_queueMutex);
         // Staging belongs to the producer. Its writes do not take m_queueMutex.
@@ -2375,6 +2393,7 @@ bool GSGlBackend::ExecuteAndGetPresentTexture(const GSPresentationRequest &reque
                 glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(vramW), static_cast<GLsizei>(vramH),
                                 GL_RGBA, GL_UNSIGNED_BYTE, frame.pixels.data());
             }
+            ++m_presentedUpdates;
             m_directVramGen = dispPageGen;
             m_directVramFbp = displayFbp;
             outGlTexId = m_directVramTex;
@@ -2405,7 +2424,12 @@ bool GSGlBackend::ExecuteAndGetPresentTexture(const GSPresentationRequest &reque
     if (it == m_fbos.end() || !it->second.hasContent)
         return false;
 
-    const GlFbo &fbo = it->second;
+    GlFbo &fbo = it->second;
+    if (fbo.drawSerial != fbo.presentedSerial)
+    {
+        ++m_presentedUpdates;
+        fbo.presentedSerial = fbo.drawSerial;
+    }
     outGlTexId = fbo.colorTex;
     outTexW = fbo.pixelW;
     outTexH = fbo.pixelH;

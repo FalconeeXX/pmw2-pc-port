@@ -18,6 +18,9 @@ public:
     explicit GSGlBackend(uint32_t internalScale = 2u);
     ~GSGlBackend() override;
 
+    // Render thread only. Counts newly presented writes, not pixel differences.
+    uint64_t PresentedUpdates() const { return m_presentedUpdates; }
+
     void SetDisplayRegisters(const GSRegisters *regs)
     {
         m_displayRegs = regs;
@@ -94,6 +97,7 @@ private:
         uint32_t logicalH = 0;
         uint32_t pixelW = 0;
         uint32_t pixelH = 0;
+        uint64_t drawSerial = 0, presentedSerial = 0;
         uint64_t lastDrawGen = 0;
         uint64_t lastUploadGen = 0;
         bool hasContent = false;
@@ -223,6 +227,7 @@ private:
     uint32_t m_clutCbp[2]{};
     bool m_clutLoaded = false;
     GSTransferCommand m_activeTransfer{};
+    uint64_t m_presentedUpdates = 0;
     uint64_t m_frameCounter = 0u;
     std::unordered_map<uint32_t, GlFbo> m_fbos;
     std::unordered_map<uint32_t, uint64_t> m_zbpDrawGen; // zbp -> m_vramGen of last GPU depth write
@@ -230,7 +235,7 @@ private:
     std::vector<uint8_t> m_texDecodeBuf;
 
     // Active GL batch state
-    std::vector<GlVertex> m_batchVerts;
+    std::vector<PendingCmd> m_execCmds;
     uint32_t m_batchPrimMode = 0; // GL_TRIANGLES, GL_LINES, GL_POINTS
     bool m_hasBatchState = false;
     GSDrawState m_batchState{};
