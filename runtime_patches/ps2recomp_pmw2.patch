@@ -5145,7 +5145,7 @@ index 8590f14..0b6fd57 100644
 +#endif
 +}
 diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
-index e60e0ba..2e1ef65 100644
+index e60e0ba..1e77b31 100644
 --- a/ps2xRuntime/src/lib/ps2_runtime.cpp
 +++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
 @@ -6,6 +6,7 @@
@@ -5169,7 +5169,7 @@ index e60e0ba..2e1ef65 100644
  
  #include <iostream>
  #include <stdexcept>
-@@ -50,9 +57,113 @@ static constexpr uint32_t DEFAULT_FB_ADDR = (PS2_RAM_SIZE - DEFAULT_FB_SIZE - 0x
+@@ -50,9 +57,109 @@ static constexpr uint32_t DEFAULT_FB_ADDR = (PS2_RAM_SIZE - DEFAULT_FB_SIZE - 0x
  static constexpr int HOST_WINDOW_WIDTH = 960;
  static constexpr int HOST_WINDOW_HEIGHT = 544;
  #else
@@ -5219,7 +5219,6 @@ index e60e0ba..2e1ef65 100644
 +        bool stretchWidescreen = false;
 +        bool showFps = true;
 +        bool bilinearFilter = true;
-+        bool gpuBackend = true;
 +        int gpuScale = 2;
 +    };
 +
@@ -5266,11 +5265,8 @@ index e60e0ba..2e1ef65 100644
 +                    else if (k == "widescreen_stretch") cfg.stretchWidescreen = (v == "1" || v == "true");
 +                    else if (k == "show_fps") cfg.showFps = (v == "1" || v == "true");
 +                    else if (k == "bilinear_filter") cfg.bilinearFilter = (v == "1" || v == "true");
-+                    else if (k == "gpu_backend") cfg.gpuBackend = (v == "1" || v == "true");
 +                    else if (k == "gpu_scale") cfg.gpuScale = std::clamp(std::atoi(v.c_str()), 1, 4);
 +                }
-+                if (const char *envGpu = std::getenv("PS2X_GS_GPU"))
-+                    cfg.gpuBackend = (envGpu[0] != '0');
 +                if (const char *envScale = std::getenv("PS2X_GS_SCALE"))
 +                    cfg.gpuScale = std::clamp(std::atoi(envScale), 1, 4);
 +                std::cout << "[PMW2] Loaded config from " << p.string()
@@ -5285,7 +5281,7 @@ index e60e0ba..2e1ef65 100644
  struct ElfHeader
  {
      uint32_t magic;
-@@ -218,12 +329,7 @@ namespace
+@@ -218,12 +325,7 @@ namespace
  
      void copyVu0ContextToState(const R5900Context *ctx, VU1State &state)
      {
@@ -5299,7 +5295,7 @@ index e60e0ba..2e1ef65 100644
          for (uint32_t i = 0; i < 16u; ++i)
          {
              state.vi[i] = static_cast<int16_t>(ctx->vi[i]);
-@@ -233,16 +339,23 @@ namespace
+@@ -233,16 +335,23 @@ namespace
          state.q = ctx->vu0_q;
          state.p = ctx->vu0_p;
          state.i = ctx->vu0_i;
@@ -5326,7 +5322,7 @@ index e60e0ba..2e1ef65 100644
  
          state.vf[0][0] = 0.0f;
          state.vf[0][1] = 0.0f;
-@@ -253,10 +366,7 @@ namespace
+@@ -253,10 +362,7 @@ namespace
  
      void copyVu0StateToContext(const VU1State &state, R5900Context *ctx)
      {
@@ -5338,7 +5334,7 @@ index e60e0ba..2e1ef65 100644
          for (uint32_t i = 0; i < 16u; ++i)
          {
              ctx->vi[i] = static_cast<uint16_t>(state.vi[i]);
-@@ -505,13 +615,15 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+@@ -505,13 +611,15 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
      }
  
      PS2_IF_AGRESSIVE_LOGS({
@@ -5360,7 +5356,7 @@ index e60e0ba..2e1ef65 100644
          {
              std::cout << "[frame:upload] idx=" << s_uploadDebugCount
                        << " tick=" << currentTick
-@@ -749,6 +861,13 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -749,6 +857,13 @@ bool PS2Runtime::syncCoreSubsystems()
      }
  
      m_gs.init(gsVram, static_cast<uint32_t>(PS2_GS_VRAM_SIZE), &m_memory.gs());
@@ -5374,7 +5370,7 @@ index e60e0ba..2e1ef65 100644
      m_gifArbiter.setProcessPacketFn([this](const uint8_t *data, uint32_t size)
                                      { m_gs.processGIFPacket(data, size); });
      m_memory.setGifArbiter(&m_gifArbiter);
-@@ -807,6 +926,19 @@ bool PS2Runtime::initialize(const char *title)
+@@ -807,6 +922,19 @@ bool PS2Runtime::initialize(const char *title)
              return false;
          }
  
@@ -5394,7 +5390,7 @@ index e60e0ba..2e1ef65 100644
          if (!syncCoreSubsystems())
          {
              std::cerr << "Failed to bind runtime core subsystems" << std::endl;
-@@ -815,12 +947,50 @@ bool PS2Runtime::initialize(const char *title)
+@@ -815,12 +943,65 @@ bool PS2Runtime::initialize(const char *title)
  #if defined(PLATFORM_VITA)
          InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title); // raylib vita does not support audio
  #else
@@ -5404,7 +5400,27 @@ index e60e0ba..2e1ef65 100644
 +        SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_VSYNC_HINT);
 +        const int initW = (cfg.width > 0) ? cfg.width : HOST_WINDOW_WIDTH;
 +        const int initH = (cfg.height > 0) ? cfg.height : HOST_WINDOW_HEIGHT;
++#if defined(_WIN32)
++        // GLFW context creation can terminate raylib before InitWindow returns.
++        SetTraceLogCallback([](int level, const char *format, va_list args) {
++            std::vfprintf(stderr, format, args);
++            std::fputc('\n', stderr);
++            if (level == LOG_FATAL)
++            {
++                GSGlBackend::ShowStartupError();
++                std::_Exit(EXIT_FAILURE);
++            }
++        });
++#endif
 +        InitWindow(initW, initH, title);
++#if defined(_WIN32)
++        SetTraceLogCallback(nullptr);
++        if (!IsWindowReady())
++        {
++            GSGlBackend::ShowStartupError();
++            return false;
++        }
++#endif
 +        // Escape is mapped to the guest's Circle button.
 +        SetExitKey(KEY_NULL);
 +        const int monitor = GetCurrentMonitor();
@@ -5439,17 +5455,12 @@ index e60e0ba..2e1ef65 100644
 +        m_audioBackend.setAudioReady(audioReady);
  #endif
 -        SetTargetFPS(60);
-+        const int monitorHz = GetMonitorRefreshRate(monitor);
-+        // When VSync matches or sits below target_fps (e.g. 60 Hz display with target_fps=60),
-+        // let hardware VSync pace SwapBuffers directly instead of Raylib's WaitTime double-sleeping past VBlank.
-+        if (monitorHz > 0 && monitorHz <= cfg.targetFps + 2)
-+            SetTargetFPS(0);
-+        else
-+            SetTargetFPS(cfg.targetFps);
++        // Keep the cap even if the driver ignores the VSync hint.
++        SetTargetFPS(cfg.targetFps);
          if (m_debugUiInitCallback)
          {
              m_debugUiInitCallback(*this, m_debugUiUserData);
-@@ -1148,6 +1318,36 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
+@@ -1148,6 +1329,36 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
          paths.cdRoot = paths.elfDirectory;
          paths.mcRoot = paths.elfDirectory / "mc0";
      }
@@ -5486,7 +5497,7 @@ index e60e0ba..2e1ef65 100644
  
      setIoPaths(paths);
  }
-@@ -1526,7 +1726,6 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
+@@ -1526,7 +1737,6 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
          return;
      }
  
@@ -5494,7 +5505,7 @@ index e60e0ba..2e1ef65 100644
      copyVu0ContextToState(ctx, m_vu0.state());
      m_vu0.execute(vu0Code, PS2_VU0_CODE_SIZE,
                    vu0Data, PS2_VU0_DATA_SIZE,
-@@ -2463,17 +2662,144 @@ void PS2Runtime::run()
+@@ -2463,16 +2673,143 @@ void PS2Runtime::run()
  
      RUNTIME_LOG("Starting execution at address 0x" << std::hex << m_cpuContext.pc << std::dec);
  
@@ -5623,25 +5634,32 @@ index e60e0ba..2e1ef65 100644
  
 -    // Rasterize on a GS thread so the EE keeps running while primitives are drawn; PS2X_GS_ASYNC=0 keeps
 -    // drawing on the game thread.
-+    // Rasterize on GPU (OpenGL 3.3 on GTX 1660 SUPER) when enabled, otherwise use GSCpuBackend.
++    // Windows always uses OpenGL, including installs with legacy software settings.
 +    GSGlBackend *glBackendPtr = nullptr;
      {
-+        const auto &cfg = pmw2Config();
-         const char *asyncSetting = std::getenv("PS2X_GS_ASYNC");
 +#if defined(_WIN32)
-+        if (cfg.gpuBackend)
++        auto backend = std::make_unique<GSGlBackend>(static_cast<uint32_t>(pmw2Config().gpuScale));
++        if (!backend->ensureGlInitialized())
 +        {
-+            auto backend = std::make_unique<GSGlBackend>(static_cast<uint32_t>(cfg.gpuScale));
-+            backend->SetDisplayRegisters(&m_memory.gs());
-+            glBackendPtr = backend.get();
-+            m_gs.setRasterBackend(std::move(backend));
++            GSGlBackend::ShowStartupError();
++            throw std::runtime_error("OpenGL 3.3 initialization failed");
 +        }
-+        else
-+#endif
++        backend->SetDisplayRegisters(&m_memory.gs());
++        glBackendPtr = backend.get();
++        m_gs.setRasterBackend(std::move(backend));
++#else
+         const char *asyncSetting = std::getenv("PS2X_GS_ASYNC");
          if (!asyncSetting || asyncSetting[0] != '0')
          {
-             auto backend = std::make_unique<GSCpuBackend>();
-@@ -2522,14 +2848,32 @@ void PS2Runtime::run()
+@@ -2481,6 +2818,7 @@ void PS2Runtime::run()
+             backend->SetDisplayRegisters(&m_memory.gs());
+             m_gs.setRasterBackend(std::move(backend));
+         }
++#endif
+     }
+ 
+     std::thread gameThread([&]()
+@@ -2522,14 +2860,32 @@ void PS2Runtime::run()
                  const uint32_t dbgGp = m_debugGp.load(std::memory_order_relaxed);
                  const auto eeSnapshot = m_eeScheduler->snapshot();
  
@@ -5674,7 +5692,7 @@ index e60e0ba..2e1ef65 100644
                                                 << " activeThreads=" << eeSnapshot.threads.size()
                                                 << " dma=" << curDma
                                                 << " gif=" << curGif
-@@ -2541,7 +2885,99 @@ void PS2Runtime::run()
+@@ -2541,7 +2897,99 @@ void PS2Runtime::run()
          });
          uint32_t presentWidth = FB_WIDTH;
          uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
@@ -5775,7 +5793,7 @@ index e60e0ba..2e1ef65 100644
  
          BeginDrawing();
          ClearBackground(BLACK);
-@@ -2549,20 +2985,173 @@ void PS2Runtime::run()
+@@ -2549,20 +2997,173 @@ void PS2Runtime::run()
          const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
          const float screenWidth = static_cast<float>(GetScreenWidth());
          const float screenHeight = static_cast<float>(GetScreenHeight());
@@ -5959,7 +5977,7 @@ index e60e0ba..2e1ef65 100644
          EndDrawing();
  
          if (WindowShouldClose())
-@@ -2579,11 +3168,16 @@ void PS2Runtime::run()
+@@ -2579,11 +3180,16 @@ void PS2Runtime::run()
          gameThread.join();
      }
  

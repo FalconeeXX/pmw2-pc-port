@@ -15,6 +15,10 @@ struct GSRegisters;
 class GSGlBackend final : public GSRasterBackend
 {
 public:
+#if defined(_WIN32)
+    static void ShowStartupError();
+#endif
+    bool ensureGlInitialized();
     explicit GSGlBackend(uint32_t internalScale = 2u);
     ~GSGlBackend() override;
 
@@ -154,7 +158,6 @@ private:
         float fog;
     };
 
-    bool ensureGlInitialized();
     void destroyGlResources();
     GlFbo &getOrCreateFbo(uint32_t fbp, uint32_t logicalW, uint32_t logicalH);
     uint32_t getOrUploadTexture(const GSDrawState &state);

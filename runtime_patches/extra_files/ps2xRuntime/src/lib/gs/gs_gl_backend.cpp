@@ -897,12 +897,31 @@ PresentationFrame GSGlBackend::Present(const GSPresentationRequest &request)
 }
 
 #if defined(_WIN32)
+void GSGlBackend::ShowStartupError()
+{
+    MessageBoxW(nullptr,
+                L"Could not initialize OpenGL 3.3 for Pac-Man World 2.\n\n"
+                L"Update your graphics driver and select an OpenGL 3.3 compatible GPU "
+                L"in Windows Graphics settings. The software renderer is no longer available.",
+                L"Pac-Man World 2 - OpenGL 3.3 required", MB_OK | MB_ICONERROR);
+}
+
 bool GSGlBackend::ensureGlInitialized()
 {
     if (m_glInitialized)
         return true;
     if (m_glFailed)
         return false;
+
+    const auto *version = reinterpret_cast<const char *>(glGetString(GL_VERSION));
+    int major = 0, minor = 0;
+    if (!version || std::sscanf(version, "%d.%d", &major, &minor) != 2 ||
+        major < 3 || (major == 3 && minor < 3))
+    {
+        std::cerr << "[GSGlBackend] OpenGL 3.3 required, got " << (version ? version : "no context") << std::endl;
+        m_glFailed = true;
+        return false;
+    }
 
     if (!g_gl.load())
     {

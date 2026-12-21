@@ -115,7 +115,6 @@ struct LauncherConfig
     bool enableMods = true;
     int targetFps = 60;
     float bloomIntensity = 0.0f;
-    bool gpuBackend = true;
     bool fxaa = false;
     bool bloom = false;
     float fovScale = 1.0f;
@@ -297,7 +296,6 @@ void loadConfigs(const fs::path &baseDir, LauncherConfig &cfg)
                     const int fps = std::stoi(v);
                     cfg.targetFps = fps > 0 ? std::min(fps, 60) : 60;
                 }
-                else if (k == "gpu_backend") cfg.gpuBackend = (v == "1" || v == "true");
                 else if (k == "bloom_intensity") cfg.bloomIntensity = std::stof(v);
                 else if (k == "fxaa") cfg.fxaa = (v == "1" || v == "true");
                 else if (k == "bloom") cfg.bloom = (v == "1" || v == "true");
@@ -405,6 +403,7 @@ void saveConfigs(const fs::path &baseDir, const LauncherConfig &cfg)
         if (cfg.bloom && !(cfg.bloomIntensity > 0.001f))
             setOrAppend("bloom_intensity", "0.26");
         setOrAppend("show_fps", std::to_string(cfg.showFps ? 1 : 0));
+        setOrAppend("gpu_backend", "1");
         setOrAppend("gpu_scale", std::to_string(cfg.gpuScale));
         setOrAppend("enable_mods", std::to_string(cfg.enableMods ? 1 : 0));
         setOrAppend("skip_intro_movies", std::to_string(cfg.skipIntro ? 1 : 0));
@@ -920,7 +919,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         };
         for (int fps : kFrameRates) addRate(fps);
         if (SendMessageW(rate, CB_GETCURSEL, 0, 0) == CB_ERR) addRate(g_app.cfg.targetFps);
-        EnableWindow(hComboScale, g_app.cfg.gpuBackend);
+        EnableWindow(hComboScale, TRUE);
 
         auto mkChk = [&](const wchar_t *text, int id, int x, int y, int w, bool checked, bool bold = false)
         {
@@ -983,7 +982,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
         drawPacManBannerArt(hdc);
         drawCard(hdc, 24, 118, 772, 112, L"PS2 DISC IMAGE (EUROPE PAL — SCES_508.88)");
-        drawCard(hdc, 24, 244, 772, 184, g_app.cfg.gpuBackend ? L"DISPLAY & GRAPHICS  -  OPENGL" : L"DISPLAY & GRAPHICS  -  SOFTWARE");
+        drawCard(hdc, 24, 244, 772, 184, L"DISPLAY & GRAPHICS  -  OPENGL 3.3");
         drawCard(hdc, 24, 442, 772, 112, L"IN-GAME CONTROLS");
 
         EndPaint(hwnd, &ps);
