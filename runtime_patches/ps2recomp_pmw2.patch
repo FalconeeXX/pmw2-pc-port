@@ -327,7 +327,7 @@ index 509fd07..79e64b1 100644
  
      std::string CodeGenerator::translateVU_VRNEXT(const Instruction &inst)
 diff --git a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
-index 1d95b1f..c11f856 100644
+index 1d95b1f..ffcca09 100644
 --- a/ps2xRuntime/CMakeLists.txt
 +++ b/ps2xRuntime/CMakeLists.txt
 @@ -384,6 +384,8 @@ add_library(ps2_runtime STATIC
@@ -348,7 +348,29 @@ index 1d95b1f..c11f856 100644
      src/lib/ps2_vif1_interpreter.cpp
      src/lib/vu/ps2_vu1_core.cpp
      src/lib/vu/ps2_vu1_upper.cpp
-@@ -508,6 +512,16 @@ target_include_directories(ps2_runtime PUBLIC
+@@ -493,6 +497,21 @@ if(PS2X_ENABLE_RUNNER_PCH)
+     target_precompile_headers(ps2EntryRunner PRIVATE ${PS2X_RUNNER_PCH_HEADERS})
+ endif()
+ 
++# Windows only: UTF-8 manifest (non-ASCII folders), message boxes and the CPU check.
++# The check is a separate C object so it never inherits AVX flags, PCH or unity builds:
++# it has to run on the processors that cannot run the rest of the program.
++if(WIN32 AND NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
++    enable_language(C)
++    enable_language(RC)
++    add_library(pmw2_startup OBJECT src/lib/pmw2_startup.c)
++    if(NOT MSVC)
++        target_compile_options(pmw2_startup PRIVATE -O2 -march=x86-64 -mno-avx)
++    endif()
++    target_sources(ps2EntryRunner PRIVATE
++        $<TARGET_OBJECTS:pmw2_startup>
++        src/ps2EntryRunner.rc
++    )
++endif()
+ if(PS2X_DEFAULT_BOOT_ELF_DEFINE)
+     target_compile_definitions(ps2EntryRunner PRIVATE
+         PS2X_DEFAULT_BOOT_ELF="${PS2X_DEFAULT_BOOT_ELF_DEFINE}"
+@@ -508,6 +527,16 @@ target_include_directories(ps2_runtime PUBLIC
      ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/Kernel
  )
  
@@ -365,7 +387,7 @@ index 1d95b1f..c11f856 100644
  target_link_libraries(ps2_runtime PUBLIC ps2_host_backend ffmpeg ps2_iop)
  target_link_libraries(ps2EntryRunner
      PRIVATE
-@@ -577,6 +591,8 @@ endif()
+@@ -577,6 +606,8 @@ endif()
  # Work around WinAPI vs raylib symbol clash for CloseWindow on x64
  if(MSVC)
      target_link_options(ps2EntryRunner PRIVATE "/FORCE:MULTIPLE")
@@ -667,10 +689,10 @@ index 09f3d9c..c8d27e5 100644
      bool tryStartIpuDma(uint32_t channelBase, uint32_t chcr);
      void serviceIpuDma();
 diff --git a/ps2xRuntime/include/runtime/ps2_pad.h b/ps2xRuntime/include/runtime/ps2_pad.h
-index 7755fe6..bb7b76c 100644
+index 7755fe6..88bb4a3 100644
 --- a/ps2xRuntime/include/runtime/ps2_pad.h
 +++ b/ps2xRuntime/include/runtime/ps2_pad.h
-@@ -11,6 +11,16 @@ public:
+@@ -11,6 +11,19 @@ public:
      ~PSPadBackend() = default;
  
      bool readState(int port, int slot, uint8_t *data, size_t size);
@@ -681,6 +703,9 @@ index 7755fe6..bb7b76c 100644
 +
 +    // Latest normalized right-stick axes (-1.0 .. +1.0) for smooth 360° camera hook
 +    static void getLatestRightStick(int port, float &outRx, float &outRy);
++
++    // Chooses the gamepad of player 1 (called once per frame on the main Raylib thread)
++    static void updateHostGamepads();
 +
 +    // Host mouse snapshot (called once per frame on the main Raylib thread)
 +    static void updateHostMouse(float deltaX, float deltaY, bool leftBtn, bool rightBtn, bool middleBtn, bool lookActive);
@@ -4766,10 +4791,10 @@ index 95f0c19..2abafc4 100644
          switch (timerOffset)
          {
 diff --git a/ps2xRuntime/src/lib/ps2_pad.cpp b/ps2xRuntime/src/lib/ps2_pad.cpp
-index 8590f14..0b6fd57 100644
+index 8590f14..59d8b4a 100644
 --- a/ps2xRuntime/src/lib/ps2_pad.cpp
 +++ b/ps2xRuntime/src/lib/ps2_pad.cpp
-@@ -1,9 +1,65 @@
+@@ -1,9 +1,123 @@
  #include "runtime/ps2_pad.h"
  #include "ps2_host_backend.h"
 +#include "pmw2_graphics_config.h"
@@ -4787,9 +4812,13 @@ index 8590f14..0b6fd57 100644
 +    __declspec(dllimport) void *__stdcall GetProcAddress(void *hModule, const char *lpProcName);
 +}
 +#endif
++
++extern "C" int glfwJoystickIsGamepad(int jid);
  
  namespace
  {
++    std::atomic<int> g_player1Pad{-1};
++    std::atomic<int> g_rumbleUser{-1};
 +    std::atomic<float> g_latestRx[4]{};
 +    std::atomic<float> g_latestRy[4]{};
 +    std::atomic<float> g_mouseLookX{0.0f};
@@ -4831,11 +4860,65 @@ index 8590f14..0b6fd57 100644
 +
 +    uint16_t g_lastLeftMotor[4]{};
 +    uint16_t g_lastRightMotor[4]{};
++    int g_lastRumbleUser[4]{-1, -1, -1, -1};
++
++    struct XInputStateCompat
++    {
++        uint32_t packet;
++        uint16_t buttons;
++        uint8_t triggers[2];
++        int16_t sticks[4];
++    };
++
++    // GLFW does not expose the XInput slot of a gamepad: find the one that is being pressed.
++    int findActiveXInputUser()
++    {
++        using PfnXInputGetState = uint32_t(__stdcall *)(uint32_t, XInputStateCompat *);
++        static PfnXInputGetState s_fn = []() -> PfnXInputGetState
++        {
++            for (const char *name : {"xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"})
++                if (void *mod = LoadLibraryA(name))
++                    if (void *fn = GetProcAddress(mod, "XInputGetState"))
++                        return reinterpret_cast<PfnXInputGetState>(fn);
++            return nullptr;
++        }();
++        for (uint32_t user = 0; s_fn && user < 4u; ++user)
++        {
++            XInputStateCompat state{};
++            if (s_fn(user, &state) != 0u)
++                continue;
++            bool active = state.buttons != 0u || state.triggers[0] > 60u || state.triggers[1] > 60u;
++            for (int16_t axis : state.sticks)
++                active |= axis > 16000 || axis < -16000;
++            if (active)
++                return static_cast<int>(user);
++        }
++        return -1;
++    }
 +#endif
++
++    constexpr int kHostPads = 4; // raylib MAX_GAMEPADS
++
++    // Wheels, flight sticks and virtual devices also occupy a slot, but have no gamepad mapping.
++    bool isHostGamepad(int pad)
++    {
++        return IsGamepadAvailable(pad) && glfwJoystickIsGamepad(pad) != 0;
++    }
++
++    bool isHostGamepadActive(int pad)
++    {
++        for (int button = GAMEPAD_BUTTON_LEFT_FACE_UP; button <= GAMEPAD_BUTTON_RIGHT_THUMB; ++button)
++            if (IsGamepadButtonDown(pad, button))
++                return true;
++        for (int axis = GAMEPAD_AXIS_LEFT_X; axis <= GAMEPAD_AXIS_RIGHT_Y; ++axis)
++            if (std::fabs(GetGamepadAxisMovement(pad, axis)) > 0.5f)
++                return true;
++        return false;
++    }
      constexpr uint8_t kPadAnalogMarker = 0x73;
      constexpr uint8_t kPadStickCenter = 0x80;
  
-@@ -25,7 +81,7 @@ namespace
+@@ -25,7 +139,7 @@ namespace
      constexpr uint16_t PAD_L2 = 0x0100u;
  }
  
@@ -4844,7 +4927,7 @@ index 8590f14..0b6fd57 100644
  {
      if (!data || size < 32)
          return false;
-@@ -37,9 +93,21 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
+@@ -37,9 +151,27 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
      data[3] = 0xFF;
      data[4] = data[5] = data[6] = data[7] = kPadStickCenter;
  
@@ -4863,12 +4946,18 @@ index 8590f14..0b6fd57 100644
 -    constexpr int kGamepad = 0;
 -    const bool useGamepad = IsGamepadAvailable(kGamepad);
 +    // Map (port, slot) -> host gamepad index (supports PS2 Multitap 4-player local)
-+    const int kGamepad = (port == 0) ? slot : (slot == 0 ? 1 : (2 + slot));
++    // Player 1 uses the gamepad chosen by updateHostGamepads(); the others keep the remaining order.
++    const int player1 = g_player1Pad.load(std::memory_order_relaxed);
++    int kGamepad = (port == 0) ? slot : (slot == 0 ? 1 : (2 + slot));
++    if (kGamepad == 0)
++        kGamepad = player1;
++    else if (kGamepad == player1)
++        kGamepad = 0;
 +    const bool useGamepad = (kGamepad >= 0 && kGamepad < 4) && IsGamepadAvailable(kGamepad);
      auto clearBit = [&btns](uint16_t mask)
      { btns &= ~mask; };
  
-@@ -65,9 +133,11 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
+@@ -65,9 +197,11 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
              clearBit(PAD_L1);
          if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_TRIGGER_1))
              clearBit(PAD_R1);
@@ -4882,7 +4971,7 @@ index 8590f14..0b6fd57 100644
              clearBit(PAD_R2);
          if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_MIDDLE_RIGHT))
              clearBit(PAD_START);
-@@ -86,40 +156,249 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
+@@ -86,40 +220,308 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
          data[7] = static_cast<uint8_t>(128 + ly * 127);
          data[4] = static_cast<uint8_t>(128 + rx * 127);
          data[5] = static_cast<uint8_t>(128 + ry * 127);
@@ -4894,15 +4983,15 @@ index 8590f14..0b6fd57 100644
      }
 -    else
 +    else if (port >= 0 && port < 4 && slot == 0)
-     {
--        if (IsKeyDown(KEY_UP) || IsKeyDown(KEY_W))
++    {
 +        g_latestRx[port].store(0.0f, std::memory_order_relaxed);
 +        g_latestRy[port].store(0.0f, std::memory_order_relaxed);
 +    }
 +
 +    // Allow keyboard input simultaneously on Player 1 (port 0, slot 0)
 +    if (port == 0 && slot == 0)
-+    {
+     {
+-        if (IsKeyDown(KEY_UP) || IsKeyDown(KEY_W))
 +        const bool up = IsKeyDown(KEY_UP) || IsKeyDown(KEY_W);
 +        const bool down = IsKeyDown(KEY_DOWN) || IsKeyDown(KEY_S);
 +        const bool left = IsKeyDown(KEY_LEFT) || IsKeyDown(KEY_A);
@@ -4952,7 +5041,9 @@ index 8590f14..0b6fd57 100644
 +        if (IsKeyDown(KEY_RIGHT_SHIFT) || IsKeyDown(KEY_TWO))
              clearBit(PAD_R2);
 -        if (IsKeyDown(KEY_ENTER))
-+        if (IsKeyDown(KEY_ESCAPE) || IsKeyDown(KEY_ENTER))
++        // Alt+Enter toggles fullscreen and must not pause the game as well.
++        if (IsKeyDown(KEY_ESCAPE) ||
++            (IsKeyDown(KEY_ENTER) && !IsKeyDown(KEY_LEFT_ALT) && !IsKeyDown(KEY_RIGHT_ALT)))
              clearBit(PAD_START);
          if (IsKeyDown(KEY_TAB))
              clearBit(PAD_SELECT);
@@ -5062,6 +5153,49 @@ index 8590f14..0b6fd57 100644
 +    outRy = g_latestRy[port].load(std::memory_order_relaxed);
 +}
 +
++void PSPadBackend::updateHostGamepads()
++{
++    const int current = g_player1Pad.load(std::memory_order_relaxed);
++    int next = (current >= 0 && isHostGamepad(current)) ? current : -1;
++    // A virtual device may look like a gamepad and never send anything: until the chosen one is used,
++    // the first gamepad that is pressed takes its place. Afterwards two players must not be swapped.
++    static bool s_used = false;
++    s_used = next >= 0 && (s_used || isHostGamepadActive(next));
++    for (int pad = 0; pad < kHostPads && !s_used; ++pad)
++    {
++        if (pad == next || !isHostGamepad(pad))
++            continue;
++        if (next < 0 || isHostGamepadActive(pad))
++        {
++            next = pad;
++            if (isHostGamepadActive(pad))
++                break;
++        }
++    }
++    if (next != current)
++    {
++        g_player1Pad.store(next, std::memory_order_relaxed);
++        g_rumbleUser.store(-1, std::memory_order_relaxed);
++        std::cout << "[PMW2][Pad] player 1: "
++                  << (next >= 0 ? GetGamepadName(next) : "no gamepad, keyboard only") << std::endl;
++    }
++#if defined(_WIN32)
++    // Empty XInput slots are slow to query: look only while a button is held, once per second and a few
++    // times per gamepad (a DirectInput one is never found).
++    static double s_nextLookup = 0.0;
++    static int s_lookups = 0;
++    if (next != current)
++        s_lookups = 0;
++    if (next >= 0 && s_lookups < 5 && g_rumbleUser.load(std::memory_order_relaxed) < 0 && GetTime() >= s_nextLookup &&
++        isHostGamepadActive(next))
++    {
++        ++s_lookups;
++        s_nextLookup = GetTime() + 1.0;
++        g_rumbleUser.store(findActiveXInputUser(), std::memory_order_relaxed);
++    }
++#endif
++}
++
 +void PSPadBackend::updateHostMouse(float deltaX, float deltaY, bool leftBtn, bool rightBtn, bool middleBtn, bool lookActive)
 +{
 +    g_mouseLeft.store(leftBtn, std::memory_order_relaxed);
@@ -5106,6 +5240,20 @@ index 8590f14..0b6fd57 100644
 +#if defined(_WIN32)
 +    const uint16_t leftVal = static_cast<uint16_t>(l * 65535.0f);
 +    const uint16_t rightVal = static_cast<uint16_t>(s * 65535.0f);
++    const int chosen = port == 0 ? g_rumbleUser.load(std::memory_order_relaxed) : port;
++    const int user = chosen >= 0 ? chosen : port;
++    if (g_lastRumbleUser[port] != user)
++    {
++        // The gamepad changed: do not leave the old one vibrating.
++        if (g_lastRumbleUser[port] >= 0 && (g_lastLeftMotor[port] != 0u || g_lastRightMotor[port] != 0u))
++        {
++            XInputVibrationCompat off{0, 0};
++            if (auto fn = resolveXInputSetState())
++                fn(static_cast<uint32_t>(g_lastRumbleUser[port]), &off);
++        }
++        g_lastRumbleUser[port] = user;
++        g_lastLeftMotor[port] = g_lastRightMotor[port] = 0;
++    }
 +    if (g_lastLeftMotor[port] == leftVal && g_lastRightMotor[port] == rightVal)
 +        return;
 +    g_lastLeftMotor[port] = leftVal;
@@ -5122,7 +5270,7 @@ index 8590f14..0b6fd57 100644
 +    if (auto fn = resolveXInputSetState())
 +    {
 +        XInputVibrationCompat vib{leftVal, rightVal};
-+        fn(static_cast<uint32_t>(port), &vib);
++        fn(static_cast<uint32_t>(user), &vib);
 +    }
 +#else
 +    (void)s;
@@ -5145,7 +5293,7 @@ index 8590f14..0b6fd57 100644
 +#endif
 +}
 diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
-index e60e0ba..73da0bb 100644
+index e60e0ba..734b431 100644
 --- a/ps2xRuntime/src/lib/ps2_runtime.cpp
 +++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
 @@ -6,6 +6,7 @@
@@ -5169,7 +5317,7 @@ index e60e0ba..73da0bb 100644
  
  #include <iostream>
  #include <stdexcept>
-@@ -50,9 +57,109 @@ static constexpr uint32_t DEFAULT_FB_ADDR = (PS2_RAM_SIZE - DEFAULT_FB_SIZE - 0x
+@@ -50,9 +57,108 @@ static constexpr uint32_t DEFAULT_FB_ADDR = (PS2_RAM_SIZE - DEFAULT_FB_SIZE - 0x
  static constexpr int HOST_WINDOW_WIDTH = 960;
  static constexpr int HOST_WINDOW_HEIGHT = 544;
  #else
@@ -5230,8 +5378,7 @@ index e60e0ba..73da0bb 100644
 +        {
 +            loaded = true;
 +            std::vector<std::filesystem::path> candidates = {
-+                std::filesystem::current_path() / "pmw2_config.ini",
-+                std::filesystem::path("E:/Games/PS2/pmw2-pc/pmw2_config.ini")
++                std::filesystem::current_path() / "pmw2_config.ini"
 +            };
 +            for (const auto &p : candidates)
 +            {
@@ -5281,7 +5428,7 @@ index e60e0ba..73da0bb 100644
  struct ElfHeader
  {
      uint32_t magic;
-@@ -113,6 +220,23 @@ namespace
+@@ -113,6 +219,23 @@ namespace
  
      thread_local DispatchHistory g_dispatchHistory;
  
@@ -5305,7 +5452,7 @@ index e60e0ba..73da0bb 100644
      bool computeFileCrc32(const std::string &path, uint32_t &crcOut)
      {
          std::ifstream file(path, std::ios::binary);
-@@ -218,12 +342,7 @@ namespace
+@@ -218,12 +341,7 @@ namespace
  
      void copyVu0ContextToState(const R5900Context *ctx, VU1State &state)
      {
@@ -5319,7 +5466,7 @@ index e60e0ba..73da0bb 100644
          for (uint32_t i = 0; i < 16u; ++i)
          {
              state.vi[i] = static_cast<int16_t>(ctx->vi[i]);
-@@ -233,16 +352,23 @@ namespace
+@@ -233,16 +351,23 @@ namespace
          state.q = ctx->vu0_q;
          state.p = ctx->vu0_p;
          state.i = ctx->vu0_i;
@@ -5346,7 +5493,7 @@ index e60e0ba..73da0bb 100644
  
          state.vf[0][0] = 0.0f;
          state.vf[0][1] = 0.0f;
-@@ -253,10 +379,7 @@ namespace
+@@ -253,10 +378,7 @@ namespace
  
      void copyVu0StateToContext(const VU1State &state, R5900Context *ctx)
      {
@@ -5358,7 +5505,7 @@ index e60e0ba..73da0bb 100644
          for (uint32_t i = 0; i < 16u; ++i)
          {
              ctx->vi[i] = static_cast<uint16_t>(state.vi[i]);
-@@ -505,13 +628,15 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+@@ -505,13 +627,15 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
      }
  
      PS2_IF_AGRESSIVE_LOGS({
@@ -5380,7 +5527,7 @@ index e60e0ba..73da0bb 100644
          {
              std::cout << "[frame:upload] idx=" << s_uploadDebugCount
                        << " tick=" << currentTick
-@@ -749,6 +874,13 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -749,6 +873,13 @@ bool PS2Runtime::syncCoreSubsystems()
      }
  
      m_gs.init(gsVram, static_cast<uint32_t>(PS2_GS_VRAM_SIZE), &m_memory.gs());
@@ -5394,7 +5541,7 @@ index e60e0ba..73da0bb 100644
      m_gifArbiter.setProcessPacketFn([this](const uint8_t *data, uint32_t size)
                                      { m_gs.processGIFPacket(data, size); });
      m_memory.setGifArbiter(&m_gifArbiter);
-@@ -807,6 +939,19 @@ bool PS2Runtime::initialize(const char *title)
+@@ -807,6 +938,19 @@ bool PS2Runtime::initialize(const char *title)
              return false;
          }
  
@@ -5414,14 +5561,16 @@ index e60e0ba..73da0bb 100644
          if (!syncCoreSubsystems())
          {
              std::cerr << "Failed to bind runtime core subsystems" << std::endl;
-@@ -815,12 +960,65 @@ bool PS2Runtime::initialize(const char *title)
+@@ -815,12 +959,68 @@ bool PS2Runtime::initialize(const char *title)
  #if defined(PLATFORM_VITA)
          InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title); // raylib vita does not support audio
  #else
 -        SetConfigFlags(FLAG_WINDOW_RESIZABLE);
 -        InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
 +        const auto &cfg = pmw2Config();
-+        SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_VSYNC_HINT);
++        // Without ALWAYS_RUN raylib stops this loop while the window is minimized, but the guest keeps
++        // queueing frames: 20 seconds took more than 5 GB.
++        SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_VSYNC_HINT | FLAG_WINDOW_ALWAYS_RUN);
 +        const int initW = (cfg.width > 0) ? cfg.width : HOST_WINDOW_WIDTH;
 +        const int initH = (cfg.height > 0) ? cfg.height : HOST_WINDOW_HEIGHT;
 +#if defined(_WIN32)
@@ -5451,11 +5600,12 @@ index e60e0ba..73da0bb 100644
 +        const int monitorWidth = GetMonitorWidth(monitor);
 +        const int monitorHeight = GetMonitorHeight(monitor);
 +        if (!cfg.fullscreen && monitorWidth > 0 && monitorHeight > 0 &&
-+            initW >= monitorWidth && initH >= monitorHeight)
++            (initW >= monitorWidth || initH >= monitorHeight))
 +        {
-+            // Fit comfortably in a normal decorated window when fullscreen=0.
-+            const int winW = std::max(1280, (monitorWidth * 4) / 5);
-+            const int winH = std::max(720, (monitorHeight * 4) / 5);
++            // Fit comfortably in a normal decorated window when fullscreen=0. One side is enough to
++            // push the title bar off screen (2560x1440 on an ultrawide, 1920x1080 on 1920x1200).
++            const int winW = std::min(monitorWidth, std::max(1280, (monitorWidth * 4) / 5));
++            const int winH = std::min((monitorHeight * 9) / 10, std::max(720, (monitorHeight * 4) / 5));
 +            const Vector2 origin = GetMonitorPosition(monitor);
 +            SetWindowSize(winW, winH);
 +            SetWindowPosition(static_cast<int>(origin.x) + (monitorWidth - winW) / 2,
@@ -5484,7 +5634,7 @@ index e60e0ba..73da0bb 100644
          if (m_debugUiInitCallback)
          {
              m_debugUiInitCallback(*this, m_debugUiUserData);
-@@ -1148,6 +1346,36 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
+@@ -1148,6 +1348,36 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
          paths.cdRoot = paths.elfDirectory;
          paths.mcRoot = paths.elfDirectory / "mc0";
      }
@@ -5521,7 +5671,7 @@ index e60e0ba..73da0bb 100644
  
      setIoPaths(paths);
  }
-@@ -1445,7 +1673,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+@@ -1445,7 +1675,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
      // Every inter-function transfer is also a deterministic EE safe point.
      // Backward edges inside generated functions use eeCheckpointDue(), while
      // this charge bounds straight-line call chains that have no local loop.
@@ -5530,7 +5680,7 @@ index e60e0ba..73da0bb 100644
      {
          return false;
      }
-@@ -1485,6 +1713,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+@@ -1485,6 +1715,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
  
      RecompiledFunction targetFn = lookupFunction(targetPc);
      const uint32_t entryPc = ctx->pc;
@@ -5538,7 +5688,7 @@ index e60e0ba..73da0bb 100644
      targetFn(rdram, ctx, this);
  
      if (isStopRequested() || ctx->pc == 0u)
-@@ -1492,6 +1721,12 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+@@ -1492,6 +1723,12 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
          return false;
      }
  
@@ -5551,7 +5701,7 @@ index e60e0ba..73da0bb 100644
      if (ctx->pc == entryPc)
      {
          ctx->pc = fallthroughPc;
-@@ -1526,7 +1761,6 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
+@@ -1526,7 +1763,6 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
          return;
      }
  
@@ -5559,7 +5709,7 @@ index e60e0ba..73da0bb 100644
      copyVu0ContextToState(ctx, m_vu0.state());
      m_vu0.execute(vu0Code, PS2_VU0_CODE_SIZE,
                    vu0Data, PS2_VU0_DATA_SIZE,
-@@ -2317,7 +2551,12 @@ void PS2Runtime::postEeEvent(EeEvent event)
+@@ -2317,7 +2553,12 @@ void PS2Runtime::postEeEvent(EeEvent event)
  
  bool PS2Runtime::eeCheckpointDue(uint32_t cycles) noexcept
  {
@@ -5573,13 +5723,12 @@ index e60e0ba..73da0bb 100644
  }
  
  [[noreturn]] void PS2Runtime::eeWaitVSyncTicks(uint32_t ticks, uint32_t resumePc)
-@@ -2463,16 +2702,143 @@ void PS2Runtime::run()
+@@ -2463,16 +2704,142 @@ void PS2Runtime::run()
  
      RUNTIME_LOG("Starting execution at address 0x" << std::hex << m_cpuContext.pc << std::dec);
  
 +    // Post-processing OpenGL 3.3 fragment shader (FXAA + subtle emissive Bloom + Vibrance)
-+    static const char *kPmw2PostFxFrag = R"GLSL(
-+#version 330
++    static const char *kPmw2PostFxFrag = R"GLSL(#version 330
 +in vec2 fragTexCoord;
 +in vec4 fragColor;
 +
@@ -5719,7 +5868,7 @@ index e60e0ba..73da0bb 100644
          const char *asyncSetting = std::getenv("PS2X_GS_ASYNC");
          if (!asyncSetting || asyncSetting[0] != '0')
          {
-@@ -2481,6 +2847,7 @@ void PS2Runtime::run()
+@@ -2481,6 +2848,7 @@ void PS2Runtime::run()
              backend->SetDisplayRegisters(&m_memory.gs());
              m_gs.setRasterBackend(std::move(backend));
          }
@@ -5727,7 +5876,7 @@ index e60e0ba..73da0bb 100644
      }
  
      std::thread gameThread([&]()
-@@ -2522,14 +2889,32 @@ void PS2Runtime::run()
+@@ -2522,14 +2890,32 @@ void PS2Runtime::run()
                  const uint32_t dbgGp = m_debugGp.load(std::memory_order_relaxed);
                  const auto eeSnapshot = m_eeScheduler->snapshot();
  
@@ -5760,7 +5909,7 @@ index e60e0ba..73da0bb 100644
                                                 << " activeThreads=" << eeSnapshot.threads.size()
                                                 << " dma=" << curDma
                                                 << " gif=" << curGif
-@@ -2541,7 +2926,99 @@ void PS2Runtime::run()
+@@ -2541,7 +2927,99 @@ void PS2Runtime::run()
          });
          uint32_t presentWidth = FB_WIDTH;
          uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
@@ -5861,7 +6010,7 @@ index e60e0ba..73da0bb 100644
  
          BeginDrawing();
          ClearBackground(BLACK);
-@@ -2549,20 +3026,173 @@ void PS2Runtime::run()
+@@ -2549,20 +3027,174 @@ void PS2Runtime::run()
          const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
          const float screenWidth = static_cast<float>(GetScreenWidth());
          const float screenHeight = static_cast<float>(GetScreenHeight());
@@ -5988,6 +6137,7 @@ index e60e0ba..73da0bb 100644
 +            const bool lookActive = IsWindowFocused() && !pmw2_gfx::config().overlayOpen.load(std::memory_order_acquire) &&
 +                                    (s_mouseLocked || rightDown);
 +            const Vector2 md = GetMouseDelta();
++            PSPadBackend::updateHostGamepads();
 +            PSPadBackend::updateHostMouse(
 +                md.x, md.y,
 +                IsWindowFocused() && IsMouseButtonDown(MOUSE_BUTTON_LEFT),
@@ -6045,7 +6195,7 @@ index e60e0ba..73da0bb 100644
          EndDrawing();
  
          if (WindowShouldClose())
-@@ -2579,11 +3209,16 @@ void PS2Runtime::run()
+@@ -2579,11 +3211,16 @@ void PS2Runtime::run()
          gameThread.join();
      }
  
@@ -8556,10 +8706,10 @@ index 6974254..c115218 100644
  
      // Upper opcode decoding (bits 5:0 of upper word)
 diff --git a/ps2xRuntime/src/main.cpp b/ps2xRuntime/src/main.cpp
-index 563bcbd..29cb64e 100644
+index 563bcbd..ae8e664 100644
 --- a/ps2xRuntime/src/main.cpp
 +++ b/ps2xRuntime/src/main.cpp
-@@ -1,5 +1,183 @@
+@@ -1,5 +1,187 @@
  #include "ps2_runtime.h"
  #include "games_database.h"
 +#include "game_overrides.h"
@@ -8583,6 +8733,10 @@ index 563bcbd..29cb64e 100644
 +#endif
 +
 +void pmw2HoldGuestPreemption(bool hold) noexcept; // ps2_runtime.cpp
++#if defined(_WIN32)
++// Errors must be visible: the launcher starts the runner without a console.
++extern "C" void pmw2ShowStartupMessage(const wchar_t *text, int fatal); // pmw2_startup.c
++#endif
 +
 +PS2_REGISTER_GAME_OVERRIDE(
 +    "Pac-Man World 2 (PAL)",
@@ -8743,11 +8897,83 @@ index 563bcbd..29cb64e 100644
  #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
  #include "ps2_debug_panel.h"
  #endif
-@@ -169,6 +347,15 @@ int main(int argc, char *argv[])
+@@ -140,6 +322,35 @@ namespace
+         return result;
+     }
+ 
++#if defined(_WIN32)
++    // Shortcuts and other launchers may start the game from another folder. Settings, saves, mods and
++    // logs are relative to the current one.
++    void useGameFolder()
++    {
++        std::error_code ec;
++        if (std::filesystem::exists("pmw2_config.ini", ec))
++            return;
++        wchar_t buffer[32768];
++        const DWORD length = GetModuleFileNameW(nullptr, buffer, static_cast<DWORD>(std::size(buffer)));
++        if (length == 0u || length >= std::size(buffer))
++            return;
++        const std::filesystem::path folder = std::filesystem::path(std::wstring(buffer, length)).parent_path();
++        if (std::filesystem::exists(folder / "pmw2_config.ini", ec))
++            std::filesystem::current_path(folder, ec);
++    }
++
++    bool currentFolderIsWritable()
++    {
++        const wchar_t *name = L"pmw2_write_test.tmp";
++        const HANDLE file = CreateFileW(name, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
++                                        FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
++        if (file == INVALID_HANDLE_VALUE)
++            return false;
++        CloseHandle(file);
++        return true;
++    }
++#endif
++
+     std::filesystem::path getExecutablePath(int argc, char *argv[])
+     {
+         if (argc >= 2 && argv[1] && argv[1][0] != '\0')
+@@ -147,7 +358,10 @@ namespace
+             std::cout << "Using argv boot path" << std::endl;
+             return std::filesystem::path(argv[1]);
+         }
+-#if defined(PS2X_DEFAULT_BOOT_ELF)
++#if defined(_WIN32)
++        std::cout << "Using the game files next to the executable" << std::endl;
++        return std::filesystem::current_path() / "game_data" / "SCES_508.88";
++#elif defined(PS2X_DEFAULT_BOOT_ELF)
+         std::cout << "Using default boot file" << std::endl;
+         const std::filesystem::path configuredPath = std::filesystem::path(PS2X_DEFAULT_BOOT_ELF);
+ #if defined(PLATFORM_VITA)
+@@ -169,6 +383,39 @@ int main(int argc, char *argv[])
  #if defined(__ANDROID__)
      redirectStdioToLogcat();
  #endif
++#if defined(_WIN32)
++    std::string bootArgument;
++    if (argc >= 2 && argv[1] && argv[1][0] != '\0')
++    {
++        std::error_code ec;
++        const auto absolute = std::filesystem::absolute(std::filesystem::path(argv[1]), ec);
++        if (!ec)
++        {
++            bootArgument = absolute.string();
++            argv[1] = bootArgument.data();
++        }
++    }
++    useGameFolder();
++    const bool writable = currentFolderIsWritable();
++#endif
 +    pmw2_logger::initialize(std::filesystem::current_path() / "logs");
++#if defined(_WIN32)
++    if (!writable)
++    {
++        std::cerr << "[PMW2] The game folder is read-only: saves and settings cannot be stored" << std::endl;
++        pmw2ShowStartupMessage(L"Windows does not allow writing in the game folder, so your progress cannot be saved.\n\n"
++                           L"Close the game and move it to a normal folder, for example C:\\Games.",
++                           0);
++    }
++#endif
 +    if (std::getenv("PS2X_FAST_VU") == nullptr)
 +    {
 +#ifdef _WIN32
@@ -8759,7 +8985,7 @@ index 563bcbd..29cb64e 100644
      setupTerminateLogger();
  
      try
-@@ -213,6 +400,9 @@ int main(int argc, char *argv[])
+@@ -213,6 +460,9 @@ int main(int argc, char *argv[])
                  static_cast<PS2DebugPanel *>(userData)->shutdown();
              },
              &debugPanel);
@@ -8769,6 +8995,18 @@ index 563bcbd..29cb64e 100644
  #endif
          if (!runtime.initialize(windowTitle.c_str()))
          {
+@@ -223,6 +473,11 @@ int main(int argc, char *argv[])
+         if (!runtime.loadELF(filePathStr))
+         {
+             std::cerr << "Failed to load ELF file: " << filePathStr << std::endl;
++#if defined(_WIN32)
++            pmw2ShowStartupMessage(L"The game files were not found.\n\nStart the game with PMW2_Launcher.exe and select "
++                               L"your disc image (Europe PAL, SCES-50888).",
++                               1);
++#endif
+             return 1;
+         }
+ 
 diff --git a/ps2xTest/CMakeLists.txt b/ps2xTest/CMakeLists.txt
 index 02daae9..2a767aa 100644
 --- a/ps2xTest/CMakeLists.txt

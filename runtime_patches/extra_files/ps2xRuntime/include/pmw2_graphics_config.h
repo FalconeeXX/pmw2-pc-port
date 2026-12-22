@@ -66,8 +66,7 @@ namespace pmw2_gfx
         {
             s_loaded = true;
             const std::vector<std::filesystem::path> candidates = {
-                std::filesystem::current_path() / "pmw2_config.ini",
-                std::filesystem::path("E:/Games/PS2/PC-Ports/pmw2-pc/pmw2_config.ini")
+                std::filesystem::current_path() / "pmw2_config.ini"
             };
             for (const auto &p : candidates)
             {

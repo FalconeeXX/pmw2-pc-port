@@ -5,12 +5,14 @@
 #include "pmw2_perf_tap.h"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <thread>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -57,6 +59,7 @@ constexpr GLenum kGL_DYNAMIC_DRAW = 0x88E8;
     using PFNGLDELETEFRAMEBUFFERSPROC = void(APIENTRY *)(GLsizei, const GLuint *);
     using PFNGLBINDFRAMEBUFFERPROC = void(APIENTRY *)(GLenum, GLuint);
     using PFNGLFRAMEBUFFERTEXTURE2DPROC = void(APIENTRY *)(GLenum, GLenum, GLenum, GLuint, GLint);
+    using PFNGLCHECKFRAMEBUFFERSTATUSPROC = GLenum(APIENTRY *)(GLenum);
     using PFNGLCREATESHADERPROC = GLuint(APIENTRY *)(GLenum);
     using PFNGLSHADERSOURCEPROC = void(APIENTRY *)(GLuint, GLsizei, const GLchar *const *, const GLint *);
     using PFNGLCOMPILESHADERPROC = void(APIENTRY *)(GLuint);
@@ -101,6 +104,7 @@ constexpr GLenum kGL_DYNAMIC_DRAW = 0x88E8;
         PFNGLDELETEFRAMEBUFFERSPROC glDeleteFramebuffers = nullptr;
         PFNGLBINDFRAMEBUFFERPROC glBindFramebuffer = nullptr;
         PFNGLFRAMEBUFFERTEXTURE2DPROC glFramebufferTexture2D = nullptr;
+        PFNGLCHECKFRAMEBUFFERSTATUSPROC glCheckFramebufferStatus = nullptr;
         PFNGLCREATESHADERPROC glCreateShader = nullptr;
         PFNGLSHADERSOURCEPROC glShaderSource = nullptr;
         PFNGLCOMPILESHADERPROC glCompileShader = nullptr;
@@ -141,7 +145,9 @@ constexpr GLenum kGL_DYNAMIC_DRAW = 0x88E8;
         template <typename T>
         static bool loadProc(T &fn, const char *name)
         {
-            fn = reinterpret_cast<T>(wglGetProcAddress(name));
+            // Some drivers return 1, 2, 3 or -1 instead of null for a missing function.
+            const auto address = reinterpret_cast<intptr_t>(wglGetProcAddress(name));
+            fn = (address >= -1 && address <= 3) ? nullptr : reinterpret_cast<T>(address);
             return fn != nullptr;
         }
 
@@ -190,6 +196,7 @@ constexpr GLenum kGL_DYNAMIC_DRAW = 0x88E8;
             ok &= loadProc(glBlendFuncSeparate, "glBlendFuncSeparate");
             ok &= loadProc(glBlendColor, "glBlendColor");
             loadProc(glGenerateMipmap, "glGenerateMipmap"); // optional
+            loadProc(glCheckFramebufferStatus, "glCheckFramebufferStatus"); // diagnostics only
             loaded = ok;
             return ok;
         }
@@ -233,8 +240,7 @@ constexpr GLenum kGL_DYNAMIC_DRAW = 0x88E8;
 
 
 
-    const char *kVertShaderSrc = R"GLSL(
-#version 330 core
+    const char *kVertShaderSrc = R"GLSL(#version 330 core
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec4 aCol;
 layout(location = 2) in vec3 aStq;
@@ -258,8 +264,7 @@ void main()
 }
 )GLSL";
 
-    const char *kFragShaderSrc = R"GLSL(
-#version 330 core
+    const char *kFragShaderSrc = R"GLSL(#version 330 core
 in vec4 vCol;
 in vec3 vStq;
 in float vFog;
@@ -280,6 +285,7 @@ uniform ivec3 uTexa;       // FBO-backed texture: 0 none, 1 CT24, 2 CT16 | AEM <
 uniform vec2 uTexUvScale;  // texture size / FBO size when sampling a larger FBO
 uniform int uMaskPass;     // partial FBMSK: 1 = keep masked bits (AND), 2 = add the others (OR)
 uniform vec4 uMask;
+uniform int uSampling;     // 0 = linear, 1 = nearest, 2 = mipmapped replacement texture
 
 out vec4 FragColor;
 
@@ -316,18 +322,30 @@ void main()
             float invQ = (abs(vStq.z) > 1e-7) ? (1.0 / vStq.z) : 1.0;
             texelPos = (vStq.xy * invQ) * uTexSize;
         }
+        texelPos = clamp(texelPos, vec2(-1048576.0), vec2(1048576.0));
+        vec2 stepX = dFdx(texelPos);
+        vec2 stepY = dFdy(texelPos);
+        // The GS samples at the pixel corner, GL at its centre. With a half-texel offset (1x and 3x
+        // scale) the centre falls exactly between two texels and rounding differs from GPU to GPU.
+        // A step of 1/64 pixel towards the corner always selects the texel the GS would use.
+        if (uSampling == 1)
+            texelPos -= clamp((stepX + stepY) / 64.0, vec2(-0.25), vec2(0.25));
         vec2 uv;
         uv.x = wrapCoord(texelPos.x, uTexSize.x, uClampMode.x, uClampBounds.x, uClampBounds.y);
         uv.y = wrapCoord(texelPos.y, uTexSize.y, uClampMode.y, uClampBounds.z, uClampBounds.w);
-        vec4 texel = texture(uTex, uv * uTexUvScale);
+        // fract() breaks the derivatives where a texture repeats, which shows as lines with mipmaps.
+        vec4 texel = (uSampling == 2)
+            ? textureGrad(uTex, uv * uTexUvScale, stepX / uTexSize * uTexUvScale, stepY / uTexSize * uTexUvScale)
+            : texture(uTex, uv * uTexUvScale);
         int texaFormat = uTexa.x & 3;
         if (texaFormat != 0)
         {
-            // CT24 and CT16 texels take their alpha from TEXA. AEM makes black texels transparent.
+            // CT24 and CT16 texels take their alpha from TEXA. AEM makes black texels transparent,
+            // except CT16 texels whose alpha bit is set.
             float black = (texaFormat == 2) ? 7.5 / 255.0 : 0.5 / 255.0;
             bool set = texaFormat == 2 && texel.a >= 127.5 / 255.0;
             texel.a = float(set ? uTexa.z : uTexa.y) / 255.0;
-            if ((uTexa.x & 4) != 0 && all(lessThan(texel.rgb, vec3(black))))
+            if ((uTexa.x & 4) != 0 && !set && all(lessThan(texel.rgb, vec3(black))))
                 texel.a = 0.0;
         }
 
@@ -396,6 +414,16 @@ void main()
         case GS_PSM_Z16S: return GSMem::PixelStorageTraits<GSMem::C16>::PageExtent();
         default: return GSMem::PixelStorageTraits<GSMem::C32>::PageExtent();
         }
+    }
+
+    // The PS2 has no infinity or NaN: exponent 255 is just a very large number. On a PC they reach the
+    // shader, where every GPU samples something different.
+    float finiteCoord(float value)
+    {
+        const uint32_t bits = std::bit_cast<uint32_t>(value);
+        if (__builtin_expect((bits & 0x7F800000u) != 0x7F800000u, 1))
+            return value;
+        return (bits & 0x80000000u) ? -1.0e25f : 1.0e25f;
     }
 
     double zMaxForPsm(uint8_t zpsm)
@@ -562,6 +590,25 @@ void GSGlBackend::publishFrameAlreadyLocked()
         m_frameCmds.clear();
     }
     m_has3dFrameInProgress = false;
+    m_pendingUploadBytes += m_frameUploadBytes;
+    m_frameUploadBytes = 0u;
+    m_pendingBytes.store(m_pendingCmds.size() * sizeof(PendingCmd) + m_pendingVerts.size() * sizeof(GlVertex) +
+                             m_pendingUploadBytes,
+                         std::memory_order_relaxed);
+}
+
+// The render loop stops while Windows runs a modal loop (dragging or resizing the window). The guest
+// keeps drawing, so the queue has to be bounded or it takes gigabytes in seconds. The wait is short and
+// bounded because the caller may hold the GS state lock that the render thread needs.
+void GSGlBackend::waitForQueueRoom()
+{
+    constexpr size_t kMaxPendingBytes = 256u * 1024u * 1024u;
+    if (m_pendingBytes.load(std::memory_order_relaxed) < kMaxPendingBytes)
+        return;
+    const auto giveUp = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+    while (m_pendingBytes.load(std::memory_order_relaxed) >= kMaxPendingBytes &&
+           std::chrono::steady_clock::now() < giveUp)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
 }
 
 void GSGlBackend::Reset()
@@ -573,6 +620,8 @@ void GSGlBackend::Reset()
     m_frameVerts.clear();
     m_pendingCmds.clear();
     m_pendingVerts.clear();
+    m_frameUploadBytes = m_pendingUploadBytes = 0u;
+    m_pendingBytes.store(0u, std::memory_order_relaxed);
     m_has3dFrameInProgress = false;
     PendingCmd cmd;
     cmd.kind = PendingCmd::Kind::Reset;
@@ -611,9 +660,9 @@ void GSGlBackend::Submit(const GSPrimitiveBatch &batch)
         }
         else
         {
-            gv.s = v.s;
-            gv.t = v.t;
-            gv.q = v.q;
+            gv.s = finiteCoord(v.s);
+            gv.t = finiteCoord(v.t);
+            gv.q = finiteCoord(v.q);
         }
         gv.fog = v.fog / 255.0f;
         return gv;
@@ -735,9 +784,9 @@ void GSGlBackend::SubmitTriangles(const GSDrawState &st, const GSVertex *verts, 
             gv.g = v.g * kInv255;
             gv.b = v.b * kInv255;
             gv.a = v.a * kInv255;
-            gv.s = v.s;
-            gv.t = v.t;
-            gv.q = v.q;
+            gv.s = finiteCoord(v.s);
+            gv.t = finiteCoord(v.t);
+            gv.q = finiteCoord(v.q);
             gv.fog = v.fog * kInv255;
         }
     }
@@ -764,9 +813,9 @@ void GSGlBackend::SubmitTriangles(const GSDrawState &st, const GSVertex *verts, 
             }
             else
             {
-                gv.s = v.s;
-                gv.t = v.t;
-                gv.q = v.q;
+                gv.s = finiteCoord(v.s);
+                gv.t = finiteCoord(v.t);
+                gv.q = finiteCoord(v.q);
             }
             gv.fog = v.fog * kInv255;
         }
@@ -830,11 +879,13 @@ void GSGlBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
 {
     if (!data || sizeBytes == 0u)
         return;
+    waitForQueueRoom();
     std::lock_guard<std::mutex> lock(m_queueMutex);
     commitStagedAlreadyLocked();
     PendingCmd cmd;
     cmd.kind = PendingCmd::Kind::UploadImage;
     cmd.uploadBytes.assign(data, data + sizeBytes);
+    m_frameUploadBytes += sizeBytes;
     m_frameCmds.push_back(std::move(cmd));
     // Direct-VRAM framebuffer uploads publish immediately when no 3D frame is open,
     // but small 16x16 macroblock texture tiles (<=1024 B, e.g. MPEG2 movie uploads)
@@ -858,6 +909,7 @@ void GSGlBackend::TextureFlush()
 
 void GSGlBackend::Sync(GSSyncReason reason)
 {
+    waitForQueueRoom();
     std::lock_guard<std::mutex> lock(m_queueMutex);
     commitStagedAlreadyLocked();
     if (reason == GSSyncReason::Finish || reason == GSSyncReason::Reset)
@@ -1117,6 +1169,7 @@ bool GSGlBackend::ensureGlInitialized()
     m_uTexUvScale = g_gl.glGetUniformLocation(m_program, "uTexUvScale");
     m_uMaskPass = g_gl.glGetUniformLocation(m_program, "uMaskPass");
     m_uMask = g_gl.glGetUniformLocation(m_program, "uMask");
+    m_uSampling = g_gl.glGetUniformLocation(m_program, "uSampling");
 
     g_gl.glGenVertexArrays(1, &m_vao);
     g_gl.glGenBuffers(1, &m_vbo);
@@ -1145,6 +1198,10 @@ bool GSGlBackend::ensureGlInitialized()
 
     m_maxAnisotropy = 1.0f;
     GLfloat maxAniso = 1.0f;
+    // An older error must not be mistaken for a missing extension (bounded: a lost context never stops).
+    for (int i = 0; i < 16 && glGetError() != GL_NO_ERROR; ++i)
+    {
+    }
     glGetFloatv(kGL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &maxAniso);
     if (glGetError() == GL_NO_ERROR && maxAniso >= 1.0f)
         m_maxAnisotropy = std::min(maxAniso, 16.0f);
@@ -1238,6 +1295,14 @@ GSGlBackend::GlFbo &GSGlBackend::getOrCreateFbo(uint32_t fbp, uint32_t logicalW,
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     g_gl.glFramebufferTexture2D(kGL_FRAMEBUFFER, kGL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, f.depthTex, 0);
     f.attachedDepth = f.depthTex;
+    if (g_gl.glCheckFramebufferStatus)
+    {
+        const GLenum status = g_gl.glCheckFramebufferStatus(kGL_FRAMEBUFFER);
+        static uint32_t s_reported = 0u;
+        if (status != 0x8CD5u && s_reported++ < 8u) // GL_FRAMEBUFFER_COMPLETE
+            std::fprintf(stderr, "[GSGlBackend] incomplete framebuffer 0x%X, fbp=%u %ux%u\n",
+                         status, fbp, f.pixelW, f.pixelH);
+    }
 
     glViewport(0, 0, static_cast<GLsizei>(f.pixelW), static_cast<GLsizei>(f.pixelH));
     glDisable(GL_SCISSOR_TEST);
@@ -1297,6 +1362,7 @@ uint32_t GSGlBackend::getOrUploadTexture(const GSDrawState &state)
     const uint32_t texFbp = tex0.tbp0 / 32u;
     m_batchTexa = {0, 0, 0};
     m_batchUvScale = {1.0f, 1.0f};
+    m_batchSampling = 0;
 
     auto computeTexMaxPageGen = [&]() -> uint64_t
     {
@@ -1439,7 +1505,7 @@ uint32_t GSGlBackend::getOrUploadTexture(const GSDrawState &state)
                 const uint8_t g = static_cast<uint8_t>(((raw >> 5) & 0x1Fu) << 3);
                 const uint8_t b = static_cast<uint8_t>(((raw >> 10) & 0x1Fu) << 3);
                 uint8_t a = ((raw >> 15) & 1u) ? state.texa.ta1 : state.texa.ta0;
-                if (state.texa.aem && r == 0 && g == 0 && b == 0) a = 0;
+                if (state.texa.aem && (raw & 0xFFFFu) == 0u) a = 0; // black with the alpha bit set stays opaque
                 clut[i] = static_cast<uint32_t>(r) | (static_cast<uint32_t>(g) << 8) |
                           (static_cast<uint32_t>(b) << 16) | (static_cast<uint32_t>(a) << 24);
             }
@@ -1492,6 +1558,7 @@ uint32_t GSGlBackend::getOrUploadTexture(const GSDrawState &state)
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
             entry.linearFilter = state.linearFilter;
         }
+        m_batchSampling = entry.mipmapped ? 2 : (entry.linearFilter ? 0 : 1);
         addTexTotal();
         return entry.glTex;
     }
@@ -1583,7 +1650,7 @@ uint32_t GSGlBackend::getOrUploadTexture(const GSDrawState &state)
                     const uint8_t g = static_cast<uint8_t>(((raw >> 5) & 0x1Fu) << 3);
                     const uint8_t b = static_cast<uint8_t>(((raw >> 10) & 0x1Fu) << 3);
                     uint8_t a = ((raw >> 15) & 1u) ? state.texa.ta1 : state.texa.ta0;
-                    if (state.texa.aem && r == 0 && g == 0 && b == 0) a = 0;
+                    if (state.texa.aem && (raw & 0xFFFFu) == 0u) a = 0; // black with the alpha bit set stays opaque
                     rowOut[x] = static_cast<uint32_t>(r) | (static_cast<uint32_t>(g) << 8) |
                                 (static_cast<uint32_t>(b) << 16) | (static_cast<uint32_t>(a) << 24);
                 }
@@ -1678,6 +1745,8 @@ uint32_t GSGlBackend::getOrUploadTexture(const GSDrawState &state)
     entry.vramGen = curPageGen;
     entry.linearFilter = useLinear;
     entry.hdReplacement = isHdReplacement;
+    entry.mipmapped = useMipmaps;
+    m_batchSampling = useMipmaps ? 2 : (useLinear ? 0 : 1);
     entry.settingsGen = curSettingsGen;
 
     // Simple LRU eviction to keep GPU texture memory bounded across long multi-level sessions
@@ -1738,6 +1807,7 @@ void GSGlBackend::flushVertexBatch(const GlVertex *verts, uint32_t vertCount)
         if (!m_glCache.valid)
         {
             glDisable(GL_CULL_FACE);
+            glDisable(GL_DITHER); // on by default, and what it does is up to the driver
             glEnable(GL_SCISSOR_TEST);
         }
         glScissor(sx0, sy0, sw, sh);
@@ -2041,6 +2111,12 @@ void GSGlBackend::flushVertexBatch(const GlVertex *verts, uint32_t vertCount)
     {
         g_gl.glUniform2f(m_uTexUvScale, uvScale[0], uvScale[1]);
         m_glCache.uvScale = uvScale;
+    }
+    const int sampling = st.prim.tme ? m_batchSampling : 0;
+    if (!m_glCache.valid || m_glCache.sampling != sampling)
+    {
+        g_gl.glUniform1i(m_uSampling, sampling);
+        m_glCache.sampling = sampling;
     }
     if (!m_glCache.valid || m_glCache.maskPass != 0)
     {
@@ -2391,6 +2467,8 @@ bool GSGlBackend::ExecuteAndGetPresentTexture(const GSPresentationRequest &reque
         cmds.swap(m_pendingCmds);
         m_execVerts.clear();
         m_execVerts.swap(m_pendingVerts);
+        m_pendingUploadBytes = 0u;
+        m_pendingBytes.store(0u, std::memory_order_relaxed);
     }
 
     ++m_frameCounter;

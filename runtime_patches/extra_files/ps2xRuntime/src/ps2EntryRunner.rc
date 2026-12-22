@@ -1,0 +1,2 @@
+// UTF-8 as the process code page: file names with any character work (Windows 10 1903 and later).
+1 24 "ps2EntryRunner.manifest"

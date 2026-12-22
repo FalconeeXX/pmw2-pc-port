@@ -53,8 +53,7 @@ namespace pmw2_modding
             cfg.initialized = true;
             // 1. Parse [modding] keys from pmw2_config.ini
             const std::filesystem::path candidates[] = {
-                std::filesystem::current_path() / "pmw2_config.ini",
-                std::filesystem::path("E:/Games/PS2/pmw2-pc/pmw2_config.ini")
+                std::filesystem::current_path() / "pmw2_config.ini"
             };
             auto trim = [](std::string &s)
             {

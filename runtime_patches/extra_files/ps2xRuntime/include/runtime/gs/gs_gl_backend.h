@@ -145,6 +145,7 @@ private:
         uint32_t glTex = 0;
         bool linearFilter = false;
         bool hdReplacement = false;
+        bool mipmapped = false;
         uint64_t vramGen = 0;
         uint64_t lastUsedFrame = 0;
         uint32_t uploadedW = 0;
@@ -167,6 +168,7 @@ private:
     void flushVertexBatch(const GlVertex *verts, uint32_t vertCount);
     void commitStagedAlreadyLocked();
     void publishFrameAlreadyLocked();
+    void waitForQueueRoom();
     void readBackLocalToHost(const GSTransferCommand &command);
     bool isRedundantUpload(const std::vector<uint8_t> &bytes);
     void attachDepthForZbp(GlFbo &fbo, uint32_t fbp, uint32_t zbp, bool writesDepth);
@@ -192,6 +194,9 @@ private:
     std::vector<GlVertex> m_frameVerts;
     std::vector<PendingCmd> m_pendingCmds;
     std::vector<GlVertex> m_pendingVerts;
+    size_t m_frameUploadBytes = 0;         // image data held by m_frameCmds
+    size_t m_pendingUploadBytes = 0;       // image data held by m_pendingCmds
+    std::atomic<size_t> m_pendingBytes{0}; // approximate size of the published queue
     std::vector<GlVertex> m_execVerts;
     bool m_has3dFrameInProgress = false;
 
@@ -236,6 +241,7 @@ private:
     int32_t m_uTexUvScale = -1;
     int32_t m_uMaskPass = -1;
     int32_t m_uMask = -1;
+    int32_t m_uSampling = -1;
 
     uint64_t m_vramGen = 1u;
     uint64_t m_pageGen[512]{};
@@ -264,6 +270,7 @@ private:
     uint32_t m_batchBoundTex = 0;
     std::array<int, 3> m_batchTexa{};           // FBO-backed CT24/CT16 texture: format | AEM << 2, TA0, TA1
     std::array<float, 2> m_batchUvScale{1.0f, 1.0f}; // texture size / FBO size
+    int m_batchSampling = 0;                         // shader uSampling for the bound texture
     uint32_t m_batchFbp = 0xFFFFFFFFu;
     uint32_t m_batchFbw = 0;
 
@@ -290,5 +297,6 @@ private:
         std::array<int, 3> texa{};
         std::array<float, 2> uvScale{};
         int maskPass = -1;
+        int sampling = -1;
     } m_glCache;
 };
