@@ -156,9 +156,6 @@
       ],
       "defaults": {
         "gpu_scale": "2"
-      },
-      "when": {
-        "gpu_backend": "1"
       }
     },
     {
@@ -188,22 +185,6 @@
       ],
       "defaults": {
         "fov_scale": "1.0"
-      }
-    },
-    {
-      "id": "filter",
-      "label": "Software output filter",
-      "group": "Display",
-      "help": "Smooth or sharpen the software framebuffer when it is scaled to the window.",
-      "choices": [
-        { "label": "Bilinear", "set": { "bilinear_filter": "1" } },
-        { "label": "Sharp", "set": { "bilinear_filter": "0" } }
-      ],
-      "defaults": {
-        "bilinear_filter": "1"
-      },
-      "when": {
-        "gpu_backend": "0"
       }
     },
     {
@@ -243,20 +224,6 @@
       ],
       "defaults": {
         "enable_mods": "1"
-      }
-    },
-    {
-      "id": "renderer",
-      "label": "Renderer backend",
-      "group": "Display",
-      "advanced": true,
-      "help": "Hardware OpenGL 3.3 is recommended; Software CPU is a fallback rasterizer.",
-      "choices": [
-        { "label": "OpenGL 3.3 GPU", "set": { "gpu_backend": "1" } },
-        { "label": "Software CPU", "set": { "gpu_backend": "0" } }
-      ],
-      "defaults": {
-        "gpu_backend": "1"
       }
     }
   ],

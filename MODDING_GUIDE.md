@@ -1,11 +1,11 @@
 # Pac-Man World 2 — Native PC Port & Modding Guide
 
 ## Avvio rapido
-Fai doppio clic su `Play_PacManWorld2.bat` in `E:\Games\PS2\pmw2-pc\`.
+Apri `PMW2_Launcher.exe` nella cartella estratta. Seleziona la tua ISO europea PAL (SCES-50888) e premi Play. Il gioco richiede OpenGL 3.3.
 
 ### Controlli rapidi in gioco
 - **F9** — Alterna proporzioni originali / 16:9 widescreen a tutto schermo
-- **F10** — Mostra / nasconde l'overlay FPS e risoluzione
+- **F10** — Mostra o nasconde Render (fotogrammi aggiornati), Game (ritmo PAL a 50 Hz) e Window (presentazioni della finestra, massimo 60 FPS)
 - **F11** — Attiva / disattiva Fullscreen
 - **F12** — Salva una cattura in `logs/pmw2_screenshot.png`
 
@@ -13,6 +13,7 @@ Fai doppio clic su `Play_PacManWorld2.bat` in `E:\Games\PS2\pmw2-pc\`.
 Modifica `pmw2_config.ini` per cambiare:
 - `width = 2560`, `height = 1440` (dimensioni della finestra di gioco)
 - `target_fps = 60` (limite predefinito e massimo). Puoi impostare un limite inferiore. I vecchi valori `0` e quelli superiori a 60 usano il massimo.
+- `gpu_scale = 2` (da 1 a 4). La modalità software è disattivata anche nei vecchi INI.
 - `fullscreen = 0` / `1`
 - `widescreen_stretch = 1` / `0`
 - `bilinear_filter = 1` / `0`
@@ -25,7 +26,7 @@ Il runtime intercetta automaticamente sia le letture **CD/DVD (`sceCdSearchFile`
 Ogni volta che il gioco cerca un file (es. `LEVELS/FOREST1E.RAR`, `MUSIC/...`, `SUBTITLE/...`), controlla **prima** la cartella:
 
 ```
-E:\Games\PS2\pmw2-pc\mods\
+.\mods\
 ```
 
 Se il file esiste lì (mantenendo lo stesso percorso relativo di `game_data\`), viene caricato **al posto di quello originale** senza dover mai toccare l'ISO!

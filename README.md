@@ -9,7 +9,7 @@ Native Windows PC port of **Pac-Man World 2 (Europe PAL, `SCES_508.88`)**, built
 1. Download the latest release (or build from source) so you have `PMW2_Launcher.exe`, `ps2EntryRunner.exe`, and the runtime DLLs in the same folder.
 2. Run **`PMW2_Launcher.exe`**.
 3. Click **Browse ISO...** and select your **Pac-Man World 2 (Europe PAL — `SCES_508.88`)** `.iso` file.
-4. Choose your resolution, 3D internal scale (`2x` HD / `3x` 2K / `4x` 4K), fullscreen/widescreen and mod options.
+4. Choose your resolution, 3D internal scale (`1x` native / `2x` default / `3x` / `4x`), fullscreen/widescreen and mod options.
 5. Click **Play Pac-Man World 2**.
    - On first launch, the launcher automatically validates `SCES_508.88` and extracts your ISO into `.\game_data\`.
    - On subsequent launches, the game starts immediately and passes your ISO path to the runtime via `PS2X_CD_IMAGE` for full CD audio (`AUDIO.IRX`).
@@ -35,6 +35,7 @@ Native Windows PC port of **Pac-Man World 2 (Europe PAL, `SCES_508.88`)**, built
 | 360° camera | Mouse (`F8` lock or hold `Right Click`) |
 
 ## Changelog
+- **v1.3.0** - Fixed a rare freeze where the picture stopped while music kept playing, and a rare endless loading screen. Both came from guest code being interrupted at the wrong moment. Restored missing or empty textures and the shadows under Pac-Man, enemies and objects. Fixed render-to-texture coordinates, depth rounding and thin lines around cutouts. The runtime now waits for the camera update to finish before restoring the view. Physical mouse and stick input still need verification. Laptops with two GPUs now ask for the dedicated one. When upgrading from the OpenGL refresh of v1.2.9, update `ps2EntryRunner.exe` and `recomplauncher.json`. Keep your saves and configuration.
 - **v1.2.9 (Windows refresh)** - Replace both `PMW2_Launcher.exe` and `ps2EntryRunner.exe` when upgrading. OpenGL 3.3 is required. The runner ignores legacy software settings, and the launcher resets `gpu_backend` to 1 when saving. If graphics initialization fails, an error explains how to check the driver and GPU. The window limit stays at 60 FPS or your lower target even when VSync is disabled.
 - **v1.2.9** - Fixed missing ghost faces in two mazes and a texture overwrite in the treetops. The OpenGL renderer now keeps draws with different palette and alpha settings separate and reuses command buffers. F10 shows updated frames presented by OpenGL (Render), PAL game ticks (Game) and window presentations (Window). A 60 FPS window limit leaves the game clock at 50 Hz.
 - **v1.2.8** - Fixed stale filtering when a cached PS2 texture switches between nearest and linear sampling. HD replacements keep their existing filtering settings.

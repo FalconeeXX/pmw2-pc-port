@@ -5145,7 +5145,7 @@ index 8590f14..0b6fd57 100644
 +#endif
 +}
 diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
-index e60e0ba..1e77b31 100644
+index e60e0ba..73da0bb 100644
 --- a/ps2xRuntime/src/lib/ps2_runtime.cpp
 +++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
 @@ -6,6 +6,7 @@
@@ -5281,7 +5281,31 @@ index e60e0ba..1e77b31 100644
  struct ElfHeader
  {
      uint32_t magic;
-@@ -218,12 +325,7 @@ namespace
+@@ -113,6 +220,23 @@ namespace
+ 
+     thread_local DispatchHistory g_dispatchHistory;
+ 
++    // Counts checkpoints that made guest code unwind to the scheduler. The PC alone cannot tell a
++    // preempted callee from a finished one: a recursive function stopped at its own recursive call,
++    // or a loop that starts at the function entry, unwinds with PC equal to the entry point.
++    std::atomic<uint32_t> g_guestUnwinds{0u};
++    // Set while a host hook wraps a guest function and must see it run to completion.
++    bool g_holdGuestPreemption = false;
++
++    bool noteGuestCheckpoint(bool due) noexcept
++    {
++        if (!due || g_holdGuestPreemption)
++        {
++            return false;
++        }
++        g_guestUnwinds.fetch_add(1u, std::memory_order_relaxed);
++        return true;
++    }
++
+     bool computeFileCrc32(const std::string &path, uint32_t &crcOut)
+     {
+         std::ifstream file(path, std::ios::binary);
+@@ -218,12 +342,7 @@ namespace
  
      void copyVu0ContextToState(const R5900Context *ctx, VU1State &state)
      {
@@ -5295,7 +5319,7 @@ index e60e0ba..1e77b31 100644
          for (uint32_t i = 0; i < 16u; ++i)
          {
              state.vi[i] = static_cast<int16_t>(ctx->vi[i]);
-@@ -233,16 +335,23 @@ namespace
+@@ -233,16 +352,23 @@ namespace
          state.q = ctx->vu0_q;
          state.p = ctx->vu0_p;
          state.i = ctx->vu0_i;
@@ -5322,7 +5346,7 @@ index e60e0ba..1e77b31 100644
  
          state.vf[0][0] = 0.0f;
          state.vf[0][1] = 0.0f;
-@@ -253,10 +362,7 @@ namespace
+@@ -253,10 +379,7 @@ namespace
  
      void copyVu0StateToContext(const VU1State &state, R5900Context *ctx)
      {
@@ -5334,7 +5358,7 @@ index e60e0ba..1e77b31 100644
          for (uint32_t i = 0; i < 16u; ++i)
          {
              ctx->vi[i] = static_cast<uint16_t>(state.vi[i]);
-@@ -505,13 +611,15 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+@@ -505,13 +628,15 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
      }
  
      PS2_IF_AGRESSIVE_LOGS({
@@ -5356,7 +5380,7 @@ index e60e0ba..1e77b31 100644
          {
              std::cout << "[frame:upload] idx=" << s_uploadDebugCount
                        << " tick=" << currentTick
-@@ -749,6 +857,13 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -749,6 +874,13 @@ bool PS2Runtime::syncCoreSubsystems()
      }
  
      m_gs.init(gsVram, static_cast<uint32_t>(PS2_GS_VRAM_SIZE), &m_memory.gs());
@@ -5370,7 +5394,7 @@ index e60e0ba..1e77b31 100644
      m_gifArbiter.setProcessPacketFn([this](const uint8_t *data, uint32_t size)
                                      { m_gs.processGIFPacket(data, size); });
      m_memory.setGifArbiter(&m_gifArbiter);
-@@ -807,6 +922,19 @@ bool PS2Runtime::initialize(const char *title)
+@@ -807,6 +939,19 @@ bool PS2Runtime::initialize(const char *title)
              return false;
          }
  
@@ -5390,7 +5414,7 @@ index e60e0ba..1e77b31 100644
          if (!syncCoreSubsystems())
          {
              std::cerr << "Failed to bind runtime core subsystems" << std::endl;
-@@ -815,12 +943,65 @@ bool PS2Runtime::initialize(const char *title)
+@@ -815,12 +960,65 @@ bool PS2Runtime::initialize(const char *title)
  #if defined(PLATFORM_VITA)
          InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title); // raylib vita does not support audio
  #else
@@ -5460,7 +5484,7 @@ index e60e0ba..1e77b31 100644
          if (m_debugUiInitCallback)
          {
              m_debugUiInitCallback(*this, m_debugUiUserData);
-@@ -1148,6 +1329,36 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
+@@ -1148,6 +1346,36 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
          paths.cdRoot = paths.elfDirectory;
          paths.mcRoot = paths.elfDirectory / "mc0";
      }
@@ -5497,7 +5521,37 @@ index e60e0ba..1e77b31 100644
  
      setIoPaths(paths);
  }
-@@ -1526,7 +1737,6 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
+@@ -1445,7 +1673,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+     // Every inter-function transfer is also a deterministic EE safe point.
+     // Backward edges inside generated functions use eeCheckpointDue(), while
+     // this charge bounds straight-line call chains that have no local loop.
+-    if (m_eeScheduler && m_eeScheduler->checkpointDue(EeScheduler::kGuestDispatchCycles))
++    if (m_eeScheduler && noteGuestCheckpoint(m_eeScheduler->checkpointDue(EeScheduler::kGuestDispatchCycles)))
+     {
+         return false;
+     }
+@@ -1485,6 +1713,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+ 
+     RecompiledFunction targetFn = lookupFunction(targetPc);
+     const uint32_t entryPc = ctx->pc;
++    const uint32_t unwinds = g_guestUnwinds.load(std::memory_order_relaxed);
+     targetFn(rdram, ctx, this);
+ 
+     if (isStopRequested() || ctx->pc == 0u)
+@@ -1492,6 +1721,12 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+         return false;
+     }
+ 
++    // The callee was preempted: keep its PC and unwind too, so that the scheduler resumes it.
++    if (g_guestUnwinds.load(std::memory_order_relaxed) != unwinds)
++    {
++        return false;
++    }
++
+     if (ctx->pc == entryPc)
+     {
+         ctx->pc = fallthroughPc;
+@@ -1526,7 +1761,6 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
          return;
      }
  
@@ -5505,7 +5559,21 @@ index e60e0ba..1e77b31 100644
      copyVu0ContextToState(ctx, m_vu0.state());
      m_vu0.execute(vu0Code, PS2_VU0_CODE_SIZE,
                    vu0Data, PS2_VU0_DATA_SIZE,
-@@ -2463,16 +2673,143 @@ void PS2Runtime::run()
+@@ -2317,7 +2551,12 @@ void PS2Runtime::postEeEvent(EeEvent event)
+ 
+ bool PS2Runtime::eeCheckpointDue(uint32_t cycles) noexcept
+ {
+-    return m_eeScheduler->checkpointDue(cycles);
++    return noteGuestCheckpoint(m_eeScheduler->checkpointDue(cycles));
++}
++
++void pmw2HoldGuestPreemption(bool hold) noexcept
++{
++    g_holdGuestPreemption = hold;
+ }
+ 
+ [[noreturn]] void PS2Runtime::eeWaitVSyncTicks(uint32_t ticks, uint32_t resumePc)
+@@ -2463,16 +2702,143 @@ void PS2Runtime::run()
  
      RUNTIME_LOG("Starting execution at address 0x" << std::hex << m_cpuContext.pc << std::dec);
  
@@ -5651,7 +5719,7 @@ index e60e0ba..1e77b31 100644
          const char *asyncSetting = std::getenv("PS2X_GS_ASYNC");
          if (!asyncSetting || asyncSetting[0] != '0')
          {
-@@ -2481,6 +2818,7 @@ void PS2Runtime::run()
+@@ -2481,6 +2847,7 @@ void PS2Runtime::run()
              backend->SetDisplayRegisters(&m_memory.gs());
              m_gs.setRasterBackend(std::move(backend));
          }
@@ -5659,7 +5727,7 @@ index e60e0ba..1e77b31 100644
      }
  
      std::thread gameThread([&]()
-@@ -2522,14 +2860,32 @@ void PS2Runtime::run()
+@@ -2522,14 +2889,32 @@ void PS2Runtime::run()
                  const uint32_t dbgGp = m_debugGp.load(std::memory_order_relaxed);
                  const auto eeSnapshot = m_eeScheduler->snapshot();
  
@@ -5692,7 +5760,7 @@ index e60e0ba..1e77b31 100644
                                                 << " activeThreads=" << eeSnapshot.threads.size()
                                                 << " dma=" << curDma
                                                 << " gif=" << curGif
-@@ -2541,7 +2897,99 @@ void PS2Runtime::run()
+@@ -2541,7 +2926,99 @@ void PS2Runtime::run()
          });
          uint32_t presentWidth = FB_WIDTH;
          uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
@@ -5793,7 +5861,7 @@ index e60e0ba..1e77b31 100644
  
          BeginDrawing();
          ClearBackground(BLACK);
-@@ -2549,20 +2997,173 @@ void PS2Runtime::run()
+@@ -2549,20 +3026,173 @@ void PS2Runtime::run()
          const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
          const float screenWidth = static_cast<float>(GetScreenWidth());
          const float screenHeight = static_cast<float>(GetScreenHeight());
@@ -5977,7 +6045,7 @@ index e60e0ba..1e77b31 100644
          EndDrawing();
  
          if (WindowShouldClose())
-@@ -2579,11 +3180,16 @@ void PS2Runtime::run()
+@@ -2579,11 +3209,16 @@ void PS2Runtime::run()
          gameThread.join();
      }
  
@@ -8488,10 +8556,10 @@ index 6974254..c115218 100644
  
      // Upper opcode decoding (bits 5:0 of upper word)
 diff --git a/ps2xRuntime/src/main.cpp b/ps2xRuntime/src/main.cpp
-index 563bcbd..a174492 100644
+index 563bcbd..29cb64e 100644
 --- a/ps2xRuntime/src/main.cpp
 +++ b/ps2xRuntime/src/main.cpp
-@@ -1,5 +1,152 @@
+@@ -1,5 +1,183 @@
  #include "ps2_runtime.h"
  #include "games_database.h"
 +#include "game_overrides.h"
@@ -8504,6 +8572,18 @@ index 563bcbd..a174492 100644
 +
 +extern "C" bool pmw2IsMouseLookActive();
 +
++#if defined(_WIN32)
++// Hybrid laptops start OpenGL on the integrated GPU unless the executable
++// itself exports these hints (NVIDIA Optimus and AMD switchable graphics).
++extern "C"
++{
++    __declspec(dllexport) unsigned long NvOptimusEnablement = 1;
++    __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
++}
++#endif
++
++void pmw2HoldGuestPreemption(bool hold) noexcept; // ps2_runtime.cpp
++
 +PS2_REGISTER_GAME_OVERRIDE(
 +    "Pac-Man World 2 (PAL)",
 +    "SCES_508.88",
@@ -8512,6 +8592,18 @@ index 563bcbd..a174492 100644
 +    [](PS2Runtime &runtime)
 +    {
 +        const bool bound = ps2_game_overrides::bindAddressHandler(runtime, 0x00248348u, "sceCdSearchFile");
++        // Generated stub wrappers return through $ra themselves. This direct binding has no wrapper, so a call
++        // preempted at its dispatch would be run again and again by the scheduler (endless loading).
++        static PS2Runtime::RecompiledFunction s_cdSearchFile = nullptr;
++        s_cdSearchFile = bound ? runtime.lookupFunction(0x00248348u) : nullptr;
++        if (s_cdSearchFile)
++        {
++            runtime.registerFunction(0x00248348u, [](uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
++            {
++                ctx->pc = getRegU32(ctx, 31);
++                s_cdSearchFile(rdram, ctx, rt);
++            });
++        }
 +        std::cout << "[PMW2][Override] Bound SCEECdSearchFile (0x00248348) -> sceCdSearchFile: "
 +                  << (bound ? "OK" : "FAILED") << std::endl;
 +
@@ -8609,7 +8701,14 @@ index 563bcbd..a174492 100644
 +                std::memcpy(rdram+0x3338d0,&e,12);
 +                std::memcpy(rdram+0x3338e0,&b,12);
 +                std::memcpy(rdram+0x3338f0,&f,12);
-+                s_origPacSetRenderCamera(rdram,ctx,rt);
++                // The original vectors are put back below, so the guest function must finish first.
++                {
++                    struct Hold {
++                        Hold() { pmw2HoldGuestPreemption(true); }
++                        ~Hold() { pmw2HoldGuestPreemption(false); }
++                    } hold;
++                    s_origPacSetRenderCamera(rdram,ctx,rt);
++                }
 +                std::memcpy(rdram+0x333820,&rotation,12);
 +                std::memcpy(rdram+0x3338d0,&eye,12);
 +                std::memcpy(rdram+0x3338e0,&up,12);
@@ -8644,7 +8743,7 @@ index 563bcbd..a174492 100644
  #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
  #include "ps2_debug_panel.h"
  #endif
-@@ -169,6 +316,15 @@ int main(int argc, char *argv[])
+@@ -169,6 +347,15 @@ int main(int argc, char *argv[])
  #if defined(__ANDROID__)
      redirectStdioToLogcat();
  #endif
@@ -8660,7 +8759,7 @@ index 563bcbd..a174492 100644
      setupTerminateLogger();
  
      try
-@@ -213,6 +369,9 @@ int main(int argc, char *argv[])
+@@ -213,6 +400,9 @@ int main(int argc, char *argv[])
                  static_cast<PS2DebugPanel *>(userData)->shutdown();
              },
              &debugPanel);

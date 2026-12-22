@@ -3,6 +3,7 @@
 #include "runtime/gs/gs_backend.h"
 #include "runtime/gs/gs_cpu_backend.h"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -97,6 +98,7 @@ private:
         uint32_t fbo = 0;
         uint32_t colorTex = 0;
         uint32_t depthTex = 0;
+        uint32_t attachedDepth = 0; // own depthTex, or the one shared through ZBUF.ZBP
         uint32_t logicalW = 0;
         uint32_t logicalH = 0;
         uint32_t pixelW = 0;
@@ -165,6 +167,9 @@ private:
     void flushVertexBatch(const GlVertex *verts, uint32_t vertCount);
     void commitStagedAlreadyLocked();
     void publishFrameAlreadyLocked();
+    void readBackLocalToHost(const GSTransferCommand &command);
+    bool isRedundantUpload(const std::vector<uint8_t> &bytes);
+    void attachDepthForZbp(GlFbo &fbo, uint32_t fbp, uint32_t zbp, bool writesDepth);
     void uploadVramRectToFbo(uint32_t fbp, uint32_t fbw, uint32_t psm, uint32_t w, uint32_t h);
 
     uint32_t m_scale = 2u;
@@ -175,7 +180,12 @@ private:
     // Embedded CPU helper strictly for accurate PS2 VRAM transfers, swizzling, and CLUT storage.
     GSCpuBackend m_vramHelper;
 
+    // Lock order: m_execMutex, then m_queueMutex. The render thread holds m_execMutex from
+    // the moment it takes a command list until local memory reflects it.
+    std::mutex m_execMutex;
     mutable std::mutex m_queueMutex;
+    std::vector<uint8_t> m_hostReadback;
+    size_t m_hostReadbackPos = 0;
     std::vector<PendingCmd> m_stageCmds;
     std::vector<GlVertex> m_stageVerts;
     std::vector<PendingCmd> m_frameCmds;
@@ -222,6 +232,10 @@ private:
     int32_t m_uFogEnable = -1;
     int32_t m_uFogColor = -1;
     int32_t m_uAlphaScale = -1;
+    int32_t m_uTexa = -1;
+    int32_t m_uTexUvScale = -1;
+    int32_t m_uMaskPass = -1;
+    int32_t m_uMask = -1;
 
     uint64_t m_vramGen = 1u;
     uint64_t m_pageGen[512]{};
@@ -230,9 +244,14 @@ private:
     uint32_t m_clutCbp[2]{};
     bool m_clutLoaded = false;
     GSTransferCommand m_activeTransfer{};
+    uint32_t m_activeTransferBytes = 0; // IMAGE bytes already applied to m_activeTransfer
+    GSTransferCommand m_restoreTransfer{};
+    std::vector<uint8_t> m_restoreBytes;
+    uint64_t m_restoreGen = 0;
     uint64_t m_presentedUpdates = 0;
     uint64_t m_frameCounter = 0u;
     std::unordered_map<uint32_t, GlFbo> m_fbos;
+    std::unordered_map<uint32_t, uint32_t> m_depthOwner; // zbp -> fbp whose depthTex holds that Z buffer
     std::unordered_map<uint32_t, uint64_t> m_zbpDrawGen; // zbp -> m_vramGen of last GPU depth write
     std::unordered_map<TexCacheKey, GlTexEntry, TexCacheKeyHash> m_texCache;
     std::vector<uint8_t> m_texDecodeBuf;
@@ -243,6 +262,8 @@ private:
     bool m_hasBatchState = false;
     GSDrawState m_batchState{};
     uint32_t m_batchBoundTex = 0;
+    std::array<int, 3> m_batchTexa{};           // FBO-backed CT24/CT16 texture: format | AEM << 2, TA0, TA1
+    std::array<float, 2> m_batchUvScale{1.0f, 1.0f}; // texture size / FBO size
     uint32_t m_batchFbp = 0xFFFFFFFFu;
     uint32_t m_batchFbw = 0;
 
@@ -266,5 +287,8 @@ private:
         uint8_t fogR = 0, fogG = 0, fogB = 0;
         float alphaScale = -1.0f;
         uint32_t boundTex = 0xFFFFFFFFu;
+        std::array<int, 3> texa{};
+        std::array<float, 2> uvScale{};
+        int maskPass = -1;
     } m_glCache;
 };

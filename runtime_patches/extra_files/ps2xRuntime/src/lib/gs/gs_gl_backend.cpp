@@ -24,16 +24,6 @@
 
 namespace
 {
-
-    constexpr uint32_t kPmw2ScratchBlock = 0x3800u;
-    struct Pmw2ScratchBacking
-    {
-        const GSGlBackend *owner = nullptr;
-        uint64_t generation = 0u;
-        std::vector<uint8_t> data;
-    };
-    thread_local Pmw2ScratchBacking g_pmw2Scratch;
-
     using GLchar = char;
     using GLsizeiptr = ptrdiff_t;
 
@@ -286,17 +276,23 @@ uniform ivec3 uAlphaTest;  // ate, atst, aref
 uniform int uFogEnable;
 uniform vec3 uFogColor;
 uniform float uAlphaScale;
+uniform ivec3 uTexa;       // FBO-backed texture: 0 none, 1 CT24, 2 CT16 | AEM << 2, TA0, TA1
+uniform vec2 uTexUvScale;  // texture size / FBO size when sampling a larger FBO
+uniform int uMaskPass;     // partial FBMSK: 1 = keep masked bits (AND), 2 = add the others (OR)
+uniform vec4 uMask;
 
 out vec4 FragColor;
 
+// The GS clamps each of the two filtered texels. Texture objects repeat, so the coordinate must stay
+// half a texel inside the clamped range or the opposite edge bleeds in (thin lines around cutouts).
 float wrapCoord(float c, float size, int mode, float cmin, float cmax)
 {
     if (mode == 0) // REPEAT
         return fract(c / size);
     if (mode == 1) // CLAMP
-        return clamp(c, 0.0, size - 0.5) / size;
+        return clamp(c, 0.5, size - 0.5) / size;
     if (mode == 2) // REGION_CLAMP
-        return clamp(c, cmin, cmax) / size;
+        return clamp(c, cmin + 0.5, cmax + 0.5) / size;
     // REGION_REPEAT: (int(c) & int(cmin)) | int(cmax)
     int ic = int(floor(c));
     int m = int(cmin);
@@ -323,7 +319,17 @@ void main()
         vec2 uv;
         uv.x = wrapCoord(texelPos.x, uTexSize.x, uClampMode.x, uClampBounds.x, uClampBounds.y);
         uv.y = wrapCoord(texelPos.y, uTexSize.y, uClampMode.y, uClampBounds.z, uClampBounds.w);
-        vec4 texel = texture(uTex, uv);
+        vec4 texel = texture(uTex, uv * uTexUvScale);
+        int texaFormat = uTexa.x & 3;
+        if (texaFormat != 0)
+        {
+            // CT24 and CT16 texels take their alpha from TEXA. AEM makes black texels transparent.
+            float black = (texaFormat == 2) ? 7.5 / 255.0 : 0.5 / 255.0;
+            bool set = texaFormat == 2 && texel.a >= 127.5 / 255.0;
+            texel.a = float(set ? uTexa.z : uTexa.y) / 255.0;
+            if ((uTexa.x & 4) != 0 && all(lessThan(texel.rgb, vec3(black))))
+                texel.a = 0.0;
+        }
 
         if (uTfx == 0) // MODULATE
         {
@@ -371,6 +377,10 @@ void main()
     }
 
     FragColor = vec4(outCol.rgb, clamp(outCol.a * uAlphaScale, 0.0, 1.0));
+    if (uMaskPass == 1)
+        FragColor = uMask / 255.0;
+    else if (uMaskPass == 2)
+        FragColor = vec4(ivec4(floor(FragColor * 255.0 + 0.5)) & ~ivec4(uMask)) / 255.0;
 }
 )GLSL";
 
@@ -700,7 +710,8 @@ void GSGlBackend::SubmitTriangles(const GSDrawState &st, const GSVertex *verts, 
     const float ofx = static_cast<float>(st.context.xyoffset.ofx) * (1.0f / 16.0f);
     // Strip PS2 interlaced half-scanline Y jitter (+8 subpixels on odd fields) for steady progressive PC output.
     const float ofy = static_cast<float>(st.context.xyoffset.ofy & ~15u) * (1.0f / 16.0f);
-    const float invZMax = static_cast<float>(1.0 / zMaxForPsm(st.context.zbuf.psm));
+    // Same rounding as Submit(): surfaces drawn through both paths must compare equal.
+    const double zMax = zMaxForPsm(st.context.zbuf.psm);
     constexpr float kInv255 = 1.0f / 255.0f;
     constexpr float kInv16 = 1.0f / 16.0f;
     const bool fst = st.prim.fst;
@@ -718,7 +729,7 @@ void GSGlBackend::SubmitTriangles(const GSDrawState &st, const GSVertex *verts, 
             GlVertex &gv = dst[i];
             gv.x = v.x - ofx;
             gv.y = v.y - ofy;
-            const float zn = v.z * invZMax;
+            const float zn = static_cast<float>(v.z / zMax);
             gv.z = zn < 0.0f ? 0.0f : (zn > 1.0f ? 1.0f : zn);
             gv.r = v.r * kInv255;
             gv.g = v.g * kInv255;
@@ -739,7 +750,7 @@ void GSGlBackend::SubmitTriangles(const GSDrawState &st, const GSVertex *verts, 
             GlVertex &gv = dst[i];
             gv.x = v.x - ofx;
             gv.y = v.y - ofy;
-            const float zn = v.z * invZMax;
+            const float zn = static_cast<float>(v.z / zMax);
             gv.z = zn < 0.0f ? 0.0f : (zn > 1.0f ? 1.0f : zn);
             gv.r = colSrc.r * kInv255;
             gv.g = colSrc.g * kInv255;
@@ -800,6 +811,13 @@ void GSGlBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
 
 void GSGlBackend::BeginTransfer(const GSTransferCommand &command)
 {
+    // The guest consumes a local-to-host transfer right after starting it, so it cannot wait
+    // in the render queue.
+    if (command.direction == 1u)
+    {
+        readBackLocalToHost(command);
+        return;
+    }
     std::lock_guard<std::mutex> lock(m_queueMutex);
     commitStagedAlreadyLocked();
     PendingCmd cmd;
@@ -865,7 +883,111 @@ bool GSGlBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
 
 uint32_t GSGlBackend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
 {
-    return m_vramHelper.ConsumeLocalToHostBytes(dst, maxBytes);
+    std::lock_guard<std::mutex> lock(m_queueMutex);
+    if (!dst || m_hostReadbackPos >= m_hostReadback.size())
+        return 0u;
+    const size_t count = std::min<size_t>(maxBytes, m_hostReadback.size() - m_hostReadbackPos);
+    std::memcpy(dst, m_hostReadback.data() + m_hostReadbackPos, count);
+    m_hostReadbackPos += count;
+    return static_cast<uint32_t>(count);
+}
+
+// PMW2 draws its shadow volumes into a 512x512 CT16S target at block 0x3800, on top of level
+// textures. It saves those textures with sceGsExecStoreImage while loading and uploads them again
+// every frame. Reading local memory before the queued uploads were applied returned zeros or old
+// data depending on thread timing, and the per-frame restore then erased the textures.
+//
+// Replays the queued transfers on a private copy: the render queue keeps its order, and the
+// producer never waits for a present (the render thread may be blocked on the GS state lock).
+void GSGlBackend::readBackLocalToHost(const GSTransferCommand &command)
+{
+    std::lock_guard<std::mutex> execLock(m_execMutex);
+    std::lock_guard<std::mutex> lock(m_queueMutex);
+    commitStagedAlreadyLocked();
+    m_hostReadback.clear();
+    m_hostReadbackPos = 0u;
+    if (!m_vram)
+        return;
+
+    const auto imageBytes = [](const GSTransferCommand &t, uint8_t psm)
+    {
+        return (static_cast<size_t>(t.trxreg.rrw) * t.trxreg.rrh *
+                    GSMem::BitsPerPixel(static_cast<GSMem::PixelStorageMode>(psm)) + 7u) / 8u;
+    };
+
+    std::vector<uint8_t> vram(m_vram, m_vram + m_vramSize);
+    GSCpuBackend copy;
+    copy.SetAsync(false);
+    copy.Initialize(vram.data(), static_cast<uint32_t>(vram.size()));
+
+    // The render thread may have stopped halfway through an upload split in several IMAGE packets.
+    if (m_activeTransfer.direction == 0u && m_activeTransferBytes != 0u &&
+        m_activeTransferBytes < imageBytes(m_activeTransfer, m_activeTransfer.bitbltbuf.dpsm))
+    {
+        GSTransferCommand done = m_activeTransfer;
+        done.direction = 1u;
+        done.bitbltbuf.sbp = done.bitbltbuf.dbp;
+        done.bitbltbuf.sbw = done.bitbltbuf.dbw;
+        done.bitbltbuf.spsm = done.bitbltbuf.dpsm;
+        done.trxpos.ssax = done.trxpos.dsax;
+        done.trxpos.ssay = done.trxpos.dsay;
+        std::vector<uint8_t> applied(m_activeTransferBytes);
+        copy.BeginTransfer(done);
+        copy.ConsumeLocalToHostBytes(applied.data(), m_activeTransferBytes);
+        copy.BeginTransfer(m_activeTransfer);
+        copy.UploadImage(applied.data(), m_activeTransferBytes);
+    }
+
+    for (const auto *queue : {&m_pendingCmds, &m_frameCmds})
+        for (const PendingCmd &cmd : *queue)
+        {
+            if (cmd.kind == PendingCmd::Kind::BeginTransfer)
+                copy.BeginTransfer(cmd.transfer);
+            else if (cmd.kind == PendingCmd::Kind::UploadImage)
+                copy.UploadImage(cmd.uploadBytes.data(), static_cast<uint32_t>(cmd.uploadBytes.size()));
+        }
+
+    m_hostReadback.resize(imageBytes(command, command.bitbltbuf.spsm));
+    copy.BeginTransfer(command);
+    m_hostReadback.resize(copy.ConsumeLocalToHostBytes(m_hostReadback.data(), static_cast<uint32_t>(m_hostReadback.size())));
+}
+
+// The per-frame restore normally writes back exactly what local memory already holds, because the
+// GPU target never lands there. Recognise it so that every texture in the area is not decoded again.
+bool GSGlBackend::isRedundantUpload(const std::vector<uint8_t> &bytes)
+{
+    const GSTransferCommand &t = m_activeTransfer;
+    if (t.direction != 0u || t.bitbltbuf.dpsm != GS_PSM_CT32 || t.bitbltbuf.dbw == 0u ||
+        t.trxreg.rrw != t.bitbltbuf.dbw * 64u || t.trxpos.dsax != 0u || t.trxpos.dsay != 0u ||
+        (t.bitbltbuf.dbp % 32u) != 0u || bytes.size() < 16384u ||
+        bytes.size() != static_cast<size_t>(t.trxreg.rrw) * t.trxreg.rrh * 4u)
+        return false;
+
+    const uint32_t basePage = t.bitbltbuf.dbp / 32u;
+    const uint32_t pages = std::min<uint32_t>((t.trxreg.rrh + 31u) / 32u * t.bitbltbuf.dbw, 512u);
+    uint64_t newest = 0u;
+    for (uint32_t p = 0u; p < pages; ++p)
+        newest = std::max(newest, m_pageGen[(basePage + p) & 511u]);
+
+    const bool same = m_restoreGen != 0u && newest <= m_restoreGen &&
+                      m_restoreTransfer.bitbltbuf.dbp == t.bitbltbuf.dbp &&
+                      m_restoreTransfer.bitbltbuf.dbw == t.bitbltbuf.dbw && m_restoreBytes == bytes;
+    if (!same)
+    {
+        m_restoreTransfer = t;
+        m_restoreBytes = bytes;
+        m_restoreGen = m_vramGen + 1u; // generation the caller assigns to this upload
+        return false;
+    }
+    // Local memory is unchanged, but on the GS the upload still replaces whatever was drawn there.
+    ++m_vramGen;
+    for (uint32_t p = 0u; p < pages; ++p)
+    {
+        m_zbpDrawGen.erase((basePage + p) & 511u);
+        if (auto it = m_fbos.find((basePage + p) & 511u); it != m_fbos.end())
+            it->second.lastUploadGen = m_vramGen;
+    }
+    return true;
 }
 
 uint32_t GSGlBackend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
@@ -991,6 +1113,10 @@ bool GSGlBackend::ensureGlInitialized()
     m_uFogEnable = g_gl.glGetUniformLocation(m_program, "uFogEnable");
     m_uFogColor = g_gl.glGetUniformLocation(m_program, "uFogColor");
     m_uAlphaScale = g_gl.glGetUniformLocation(m_program, "uAlphaScale");
+    m_uTexa = g_gl.glGetUniformLocation(m_program, "uTexa");
+    m_uTexUvScale = g_gl.glGetUniformLocation(m_program, "uTexUvScale");
+    m_uMaskPass = g_gl.glGetUniformLocation(m_program, "uMaskPass");
+    m_uMask = g_gl.glGetUniformLocation(m_program, "uMask");
 
     g_gl.glGenVertexArrays(1, &m_vao);
     g_gl.glGenBuffers(1, &m_vbo);
@@ -1031,12 +1157,6 @@ bool GSGlBackend::ensureGlInitialized()
 
 void GSGlBackend::destroyGlResources()
 {
-    if (g_pmw2Scratch.owner == this)
-    {
-        g_pmw2Scratch.owner = nullptr;
-        g_pmw2Scratch.generation = 0u;
-    }
-
     if (!m_glInitialized)
         return;
     for (auto &[k, f] : m_fbos)
@@ -1060,6 +1180,7 @@ void GSGlBackend::destroyGlResources()
     if (m_program) g_gl.glDeleteProgram(m_program);
     m_whiteTex = m_transparentTex = m_feedbackTex = m_feedbackW = m_feedbackH = m_lastBoundFbo = m_lastBoundFboW = m_lastBoundFboH = 0;
     m_zbpDrawGen.clear();
+    m_depthOwner.clear();
     m_directVramTex = m_directVramW = m_directVramH = m_vbo = m_vao = m_program = 0;
     m_glInitialized = false;
 }
@@ -1078,6 +1199,14 @@ GSGlBackend::GlFbo &GSGlBackend::getOrCreateFbo(uint32_t fbp, uint32_t logicalW,
         return f;
     }
 
+    // Other targets may be using this depth texture through a shared ZBP.
+    for (auto &[k, other] : m_fbos)
+        if (&other != &f && other.fbo != 0u && f.depthTex != 0u && other.attachedDepth == f.depthTex)
+        {
+            g_gl.glBindFramebuffer(kGL_FRAMEBUFFER, other.fbo);
+            g_gl.glFramebufferTexture2D(kGL_FRAMEBUFFER, kGL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, other.depthTex, 0);
+            other.attachedDepth = other.depthTex;
+        }
     if (f.colorTex) glDeleteTextures(1, &f.colorTex);
     if (f.depthTex) glDeleteTextures(1, &f.depthTex);
     if (f.fbo) g_gl.glDeleteFramebuffers(1, &f.fbo);
@@ -1108,6 +1237,7 @@ GSGlBackend::GlFbo &GSGlBackend::getOrCreateFbo(uint32_t fbp, uint32_t logicalW,
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     g_gl.glFramebufferTexture2D(kGL_FRAMEBUFFER, kGL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, f.depthTex, 0);
+    f.attachedDepth = f.depthTex;
 
     glViewport(0, 0, static_cast<GLsizei>(f.pixelW), static_cast<GLsizei>(f.pixelH));
     glDisable(GL_SCISSOR_TEST);
@@ -1117,6 +1247,24 @@ GSGlBackend::GlFbo &GSGlBackend::getOrCreateFbo(uint32_t fbp, uint32_t logicalW,
     glClearDepth(0.0);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     return f;
+}
+
+// On the GS the Z buffer is selected by ZBUF.ZBP and is independent of the colour target. PMW2 tests
+// its shadow volumes (target 448) against the depth of the scene (target 64). The target must be bound.
+void GSGlBackend::attachDepthForZbp(GlFbo &fbo, uint32_t fbp, uint32_t zbp, bool writesDepth)
+{
+    uint32_t want = fbo.depthTex;
+    const auto owner = m_depthOwner.find(zbp);
+    const auto source = owner != m_depthOwner.end() ? m_fbos.find(owner->second) : m_fbos.end();
+    if (source != m_fbos.end() && source->second.depthTex != 0u &&
+        source->second.pixelW == fbo.pixelW && source->second.pixelH == fbo.pixelH)
+        want = source->second.depthTex;
+    else if (writesDepth)
+        m_depthOwner[zbp] = fbp;
+    if (fbo.attachedDepth == want)
+        return;
+    g_gl.glFramebufferTexture2D(kGL_FRAMEBUFFER, kGL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, want, 0);
+    fbo.attachedDepth = want;
 }
 
 // Perf breakdown counters (strictly GL thread, active only when PS2X_PERF_LOG is set)
@@ -1146,11 +1294,9 @@ uint32_t GSGlBackend::getOrUploadTexture(const GSDrawState &state)
     const uint16_t w = std::clamp<uint16_t>(state.textureWidth, 1u, 1024u);
     const uint16_t h = std::clamp<uint16_t>(state.textureHeight, 1u, 1024u);
 
-
-    const bool scratchSource = g_pmw2Scratch.owner == this && g_pmw2Scratch.generation != 0u &&
-        tex0.tbp0 == kPmw2ScratchBlock && (tex0.psm == GS_PSM_CT32 || tex0.psm == GS_PSM_CT24 ||
-                                         tex0.psm == GS_PSM_CT16 || tex0.psm == GS_PSM_CT16S);
     const uint32_t texFbp = tex0.tbp0 / 32u;
+    m_batchTexa = {0, 0, 0};
+    m_batchUvScale = {1.0f, 1.0f};
 
     auto computeTexMaxPageGen = [&]() -> uint64_t
     {
@@ -1168,7 +1314,7 @@ uint32_t GSGlBackend::getOrUploadTexture(const GSDrawState &state)
             for (uint32_t col = 0; col < pagesWide + spill; ++col)
                 maxG = std::max(maxG, m_pageGen[(first + col) & 511u]);
         }
-        return scratchSource ? std::max(maxG, g_pmw2Scratch.generation) : maxG;
+        return maxG;
     };
 
     // If this texture samples an active GPU Z-buffer (tbp0=zbp*32) that has NOT been overwritten
@@ -1202,6 +1348,10 @@ uint32_t GSGlBackend::getOrUploadTexture(const GSDrawState &state)
         auto fboIt = m_fbos.find(texFbp);
         if (fboIt != m_fbos.end() && fboIt->second.hasContent && fboIt->second.lastDrawGen >= fboIt->second.lastUploadGen)
         {
+            if (tex0.psm != GS_PSM_CT32)
+                m_batchTexa = {(tex0.psm == GS_PSM_CT24 ? 1 : 2) | (state.texa.aem ? 4 : 0), state.texa.ta0, state.texa.ta1};
+            m_batchUvScale = {static_cast<float>(w) / static_cast<float>(fboIt->second.logicalW),
+                              static_cast<float>(h) / static_cast<float>(fboIt->second.logicalH)};
             if (texFbp != state.context.frame.fbp)
             {
                 return fboIt->second.colorTex;
@@ -1351,7 +1501,7 @@ uint32_t GSGlBackend::getOrUploadTexture(const GSDrawState &state)
     // Decode PS2 swizzled texture directly from m_vram (lock-free, zero per-pixel mutex!)
     m_texDecodeBuf.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
     uint8_t *dst = m_texDecodeBuf.data();
-    uint8_t *vram = scratchSource ? g_pmw2Scratch.data.data() : m_vram;
+    uint8_t *vram = m_vram;
     const uint32_t tbp0 = tex0.tbp0;
     const uint32_t tbw = std::max<uint32_t>(tex0.tbw, 1u);
 
@@ -1601,6 +1751,8 @@ void GSGlBackend::flushVertexBatch(const GlVertex *verts, uint32_t vertCount)
         m_zbpDrawGen[ctx.zbuf.zbp] = m_vramGen;
     const bool wantDepthEnable = !(depthFunc == GL_ALWAYS && ctx.zbuf.zmask);
     const bool wantDepthMask = wantDepthEnable && !ctx.zbuf.zmask;
+    if (wantDepthEnable)
+        attachDepthForZbp(fbo, ctx.frame.fbp, ctx.zbuf.zbp, wantDepthMask);
     if (!m_glCache.valid || m_glCache.depthEnabled != wantDepthEnable ||
         (wantDepthEnable && m_glCache.depthFunc != depthFunc) || m_glCache.depthMask != wantDepthMask)
     {
@@ -1878,6 +2030,24 @@ void GSGlBackend::flushVertexBatch(const GlVertex *verts, uint32_t vertCount)
         m_glCache.alphaScale = alphaScale;
     }
 
+    const std::array<int, 3> texa = st.prim.tme ? m_batchTexa : std::array<int, 3>{};
+    if (!m_glCache.valid || m_glCache.texa != texa)
+    {
+        g_gl.glUniform3i(m_uTexa, texa[0], texa[1], texa[2]);
+        m_glCache.texa = texa;
+    }
+    const std::array<float, 2> uvScale = st.prim.tme ? m_batchUvScale : std::array<float, 2>{1.0f, 1.0f};
+    if (!m_glCache.valid || m_glCache.uvScale != uvScale)
+    {
+        g_gl.glUniform2f(m_uTexUvScale, uvScale[0], uvScale[1]);
+        m_glCache.uvScale = uvScale;
+    }
+    if (!m_glCache.valid || m_glCache.maskPass != 0)
+    {
+        g_gl.glUniform1i(m_uMaskPass, 0);
+        m_glCache.maskPass = 0;
+    }
+
     const uint32_t wantTex = st.prim.tme ? m_batchBoundTex : m_whiteTex;
     if (!m_glCache.valid || m_glCache.boundTex != wantTex)
     {
@@ -1887,6 +2057,32 @@ void GSGlBackend::flushVertexBatch(const GlVertex *verts, uint32_t vertCount)
     m_glCache.valid = true;
 
     const GLint firstVert = static_cast<GLint>(verts - m_execVerts.data());
+
+    // glColorMask only covers whole channels. PMW2 keeps bit 7 of each channel (FBMSK 00808080) to
+    // turn its shadow counter into a mask: dst = (dst & mask) | (src & ~mask). Logic operations
+    // replace blending, so this applies to unblended draws only.
+    bool partialMask = false;
+    for (uint32_t shift = 0u; shift < 32u; shift += 8u)
+    {
+        const uint32_t channel = (fbmsk >> shift) & 0xFFu;
+        partialMask |= channel != 0u && channel != 0xFFu;
+    }
+    if (partialMask && !st.prim.abe)
+    {
+        g_gl.glUniform4f(m_uMask, static_cast<float>(fbmsk & 0xFFu), static_cast<float>((fbmsk >> 8) & 0xFFu),
+                         static_cast<float>((fbmsk >> 16) & 0xFFu), static_cast<float>(fbmsk >> 24));
+        glEnable(GL_COLOR_LOGIC_OP);
+        glLogicOp(GL_AND);
+        g_gl.glUniform1i(m_uMaskPass, 1);
+        glDrawArrays(m_batchPrimMode, firstVert, static_cast<GLsizei>(vertCount));
+        glLogicOp(GL_OR);
+        g_gl.glUniform1i(m_uMaskPass, 2);
+        glDrawArrays(m_batchPrimMode, firstVert, static_cast<GLsizei>(vertCount));
+        glLogicOp(GL_COPY);
+        glDisable(GL_COLOR_LOGIC_OP);
+        m_glCache.maskPass = 2;
+        return;
+    }
     glDrawArrays(m_batchPrimMode, firstVert, static_cast<GLsizei>(vertCount));
 }
 
@@ -1919,9 +2115,6 @@ void GSGlBackend::executeCommandList(std::vector<PendingCmd> &cmds)
         switch (cmd.kind)
         {
         case PendingCmd::Kind::Reset:
-            if (g_pmw2Scratch.owner == this)
-                g_pmw2Scratch.generation = 0u;
-
             m_hasBatchState = false;
             m_vramGen++;
             m_zbpDrawGen.clear();
@@ -2018,10 +2211,7 @@ void GSGlBackend::executeCommandList(std::vector<PendingCmd> &cmds)
 
         case PendingCmd::Kind::BeginTransfer:
             m_activeTransfer = cmd.transfer;
-
-            if (cmd.transfer.direction == 2u && cmd.transfer.bitbltbuf.dbp == kPmw2ScratchBlock &&
-                g_pmw2Scratch.owner == this)
-                g_pmw2Scratch.generation = 0u;
+            m_activeTransferBytes = 0u;
             m_vramHelper.BeginTransfer(cmd.transfer);
             if (cmd.transfer.direction == 2u) // Local-to-local VRAM copy modifies destination pages
             {
@@ -2052,53 +2242,9 @@ void GSGlBackend::executeCommandList(std::vector<PendingCmd> &cmds)
         {
             static const bool s_glPerf = std::getenv("PS2X_PERF_LOG") != nullptr;
             const auto upT0 = s_glPerf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            // PMW2 (FORES1AE bear/crates fix, v1.2.5): the game clears its
-            // 128x320 CT32 scratch render target at DBP 0x3800 with an all-zero
-            // IMAGE transfer. On GS hardware the GPU target owns that area; with
-            // the GL backend the zero upload wipes the CT16 palette at CBP 14351
-            // sitting in the same pages, making the bear invisible/garbled.
-            // Skip only this exact all-zero clear (verified in texture-qa trace).
-            {
-                const auto &transfer = m_activeTransfer;
-                if (transfer.direction == 0u && transfer.bitbltbuf.dbp == 0x3800u &&
-                    transfer.bitbltbuf.dbw == 2u && transfer.bitbltbuf.dpsm == GS_PSM_CT32 &&
-                    transfer.trxpos.dsax == 0u && transfer.trxpos.dsay == 0u &&
-                    transfer.trxreg.rrw == 128u && transfer.trxreg.rrh == 320u &&
-                    cmd.uploadBytes.size() == 128u * 320u * 4u &&
-                    std::all_of(cmd.uploadBytes.begin(), cmd.uploadBytes.end(),
-                                [](uint8_t byte) { return byte == 0u; }))
-                {
-                    break;
-                }
-            }
-
-            const auto &scratchTransfer = m_activeTransfer;
-            // The 128x416 target in MAZE2AE spans blocks 0x3800-0x3b3f,
-            // overlapping the indexed ghost textures and their palettes.
-            // MAZE1BE and TREES3E use 128x64 and 128x96. Keep these transfers
-            // on the isolated 128x224 backing, never in the CPU texture copy.
-            const uint32_t scratchRows = scratchTransfer.trxreg.rrh;
-            if (scratchTransfer.direction == 0u && scratchTransfer.bitbltbuf.dbp == kPmw2ScratchBlock &&
-                scratchTransfer.bitbltbuf.dbw == 2u && scratchTransfer.bitbltbuf.dpsm == GS_PSM_CT32 &&
-                scratchTransfer.trxpos.dsax == 0u && scratchTransfer.trxpos.dsay == 0u &&
-                scratchTransfer.trxreg.rrw == 128u &&
-                (scratchRows == 64u || scratchRows == 96u || scratchRows == 224u || scratchRows == 416u) &&
-                cmd.uploadBytes.size() == 128u * scratchRows * 4u)
-            {
-                if (g_pmw2Scratch.owner != this || g_pmw2Scratch.generation == 0u)
-                    g_pmw2Scratch.data.assign(GSMem::MEMORY_SIZE, 0u);
-                uint32_t column = 0u, row = 0u;
-                GSMem::UploadLinearRect(g_pmw2Scratch.data.data(), kPmw2ScratchBlock, 2u,
-                                        GS_PSM_CT32, 0u, 0u, 128u, column, row,
-                                        cmd.uploadBytes.data(), 128u * scratchRows);
-                g_pmw2Scratch.owner = this;
-                g_pmw2Scratch.generation = ++m_vramGen;
-                if (auto it = m_fbos.find(kPmw2ScratchBlock / 32u); it != m_fbos.end())
-                    it->second.lastUploadGen = m_vramGen;
+            if (isRedundantUpload(cmd.uploadBytes))
                 break;
-            }
-            if (g_pmw2Scratch.owner == this && scratchTransfer.bitbltbuf.dbp == kPmw2ScratchBlock)
-                g_pmw2Scratch.generation = 0u;
+            m_activeTransferBytes += static_cast<uint32_t>(cmd.uploadBytes.size());
             m_vramHelper.UploadImage(cmd.uploadBytes.data(), static_cast<uint32_t>(cmd.uploadBytes.size()));
             if (s_glPerf)
             {
@@ -2229,6 +2375,7 @@ bool GSGlBackend::ExecuteAndGetPresentTexture(const GSPresentationRequest &reque
         return false;
 
     UploadScope uploadScope;
+    std::unique_lock<std::mutex> execLock(m_execMutex);
     // Clear on the render thread, outside the queue lock. Recycle capacity
     // through pending/frame swaps instead of freeing the command list every present.
     auto &cmds = m_execCmds;
@@ -2274,6 +2421,7 @@ bool GSGlBackend::ExecuteAndGetPresentTexture(const GSPresentationRequest &reque
         const double decBefore = s_glPerf ? g_glPerfBreak.texDecodeMs : 0.0;
         const double drawBefore = s_glPerf ? g_glPerfBreak.drawMs : 0.0;
         executeCommandList(cmds);
+        execLock.unlock();
         if (s_glPerf)
         {
             static auto s_glWinStart = std::chrono::steady_clock::now();
@@ -2345,6 +2493,9 @@ bool GSGlBackend::ExecuteAndGetPresentTexture(const GSPresentationRequest &reque
         g_gl.glBlendEquationSeparate(kGL_FUNC_ADD, kGL_FUNC_ADD);
         g_gl.glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ZERO);
     }
+
+    if (execLock.owns_lock())
+        execLock.unlock();
 
     // Determine which FBO to present (same logic as GSCpuBackend::Present)
     const bool en1 = (request.pmode & 1ull) != 0ull;
